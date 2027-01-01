@@ -154,7 +154,12 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         val id = GoogleSheetSource.idFrom(link) ?: return say("That isn't a Google Sheets link. It should contain docs.google.com/spreadsheets.")
         connect("google:$id")
     }
-    private fun connect(stored: String) = run("Opening your spreadsheet") {
+    /** Starts the demo afresh each time. */
+    fun tryDemo() = connect(DemoSource.STORED, fresh = true)
+    val isDemo get() = stored == DemoSource.STORED
+
+    private fun connect(stored: String, fresh: Boolean = false) = run("Opening your spreadsheet") {
+        if (fresh) withContext(Dispatchers.IO) { ledger.resetDemo() }
         val s = ledger.open(stored); val title = s.title(); val tabs = s.tabs()
         // Go back to the tab it was left on, or else the one that looks most like an expense list.
         val last = ledger.recents.firstOrNull { it.stored == stored }?.tab?.takeIf { it in tabs }?.let { t -> s.grid(t).takeIf { ledger.schema(stored, t, it) != null }?.let { t to it } }
@@ -299,6 +304,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     fun setReminders(change: (ReminderSettings) -> ReminderSettings) { ui = ui.copy(reminders = change(ui.reminders)); ledger.save(stored, ui.tab, ui.reminders) }
 
     fun setAutomatic(on: Boolean) {
+        if (isDemo) return tell("The demo never sends email. With your own spreadsheet, this sends reminders from your Gmail.")
         if (!on) { setReminders { it.copy(automatic = false, status = "") }; return Mail.schedule(getApplication(), false) }
         run("Turning on reminders") {
             Mail.token(getApplication()) // asks for permission now, while there's someone to answer
@@ -309,6 +315,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun sendReminders() {
         val d = ui.debts ?: return; setReminders { it }
+        if (isDemo) return tell("Nothing was sent, as this is the demo. With your own spreadsheet, Tally would have emailed ${d.reminders(ui.reminders).joinToString(" and ") { it.name }}.")
         run("Sending reminders") {
             if (!confirmed) {
                 val now = ledger.debts(source ?: return@run, stored, ui.tab); confirmed = true
@@ -468,7 +475,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             val values = schema.toRow(draft(f, schema))
             s.write(ui.tab, row, values)
             saved = Saved(ui.tab, row, values, values.mapValues { Value.Clear }, "Removed")
-            prefs.edit { f.payers.firstOrNull()?.let { putString("payer", it) }; putString("currency", f.currency) }
+            if (!isDemo) prefs.edit { f.payers.firstOrNull()?.let { putString("payer", it) }; putString("currency", f.currency) }
             ui = ui.copy(screen = Screen.HOME, form = Form(), filter = Filter()) // so the new entry is never hidden
             show(ui.tab, s.grid(ui.tab))
             say("Added to row ${row + 1}", undo = true)

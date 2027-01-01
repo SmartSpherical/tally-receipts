@@ -17,8 +17,8 @@ android {
         applicationId = "com.smartspherical.tally"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.5"
         // Google's public test ads. Every build uses these except a store (release) build.
         manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713"
         buildConfigField("String", "AD_BANNER", "\"ca-app-pub-3940256099942544/9214589741\"")

@@ -20,7 +20,17 @@ data class ReminderSettings(val people: List<ReminderPerson> = emptyList(), val 
 class Ledger(private val context: Context) {
     val prefs = context.getSharedPreferences("tally", 0)!!
 
-    fun open(stored: String): SheetSource = if (stored.startsWith("google:")) GoogleSheetSource(context, stored.removePrefix("google:")) else FileSource(context, Uri.parse(stored))
+    fun open(stored: String): SheetSource = when {
+        stored == DemoSource.STORED -> DemoSource(context)
+        stored.startsWith("google:") -> GoogleSheetSource(context, stored.removePrefix("google:"))
+        else -> FileSource(context, Uri.parse(stored))
+    }
+
+    /** Puts the demo back to how it first was, with nothing remembered about it. */
+    fun resetDemo() {
+        DemoSource.reset(context)
+        prefs.edit { prefs.all.keys.filter { it == "rates:${DemoSource.STORED}" || it.startsWith("roles:${DemoSource.STORED}:") || it.startsWith("reminders:${DemoSource.STORED}|") }.forEach(::remove) }
+    }
 
     suspend fun schema(stored: String, tab: String, grid: Grid) = withContext(Dispatchers.Default) { SchemaDetector.detect(grid) }?.let { s ->
         val roles = prefs.getString("roles:$stored:$tab", null)?.let(::JSONObject) ?: JSONObject()

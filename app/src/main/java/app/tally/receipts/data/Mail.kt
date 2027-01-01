@@ -44,6 +44,7 @@ object Mail {
 
     /** Sends what's due and records each one straight away, so a failure part-way never emails anyone twice. */
     suspend fun sendAll(context: Context, ledger: Ledger, stored: String, tab: String, debts: DebtSnapshot, onlyDue: Boolean): Int = sending.withLock {
+        if (stored == DemoSource.STORED) throw UserError("The demo never sends email.")
         val today = LocalDate.now(); var sent = 0
         val all = ledger.reminders(stored, tab)
         if (onlyDue && !all.automatic) return 0

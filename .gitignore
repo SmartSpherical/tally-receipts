@@ -8,6 +8,8 @@ local.properties
 *.xls
 *.csv
 *.pdf
+# Made-up sample data for the demo
+!app/src/main/assets/demo.xlsx
 DebtReminders.gs
 .claude/
 .DS_Store

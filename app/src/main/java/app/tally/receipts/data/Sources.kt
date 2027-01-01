@@ -19,6 +19,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.lang.ref.SoftReference
 import java.net.HttpURLConnection
@@ -118,12 +119,24 @@ class FileSource(private val context: Context, private val uri: Uri) : SheetSour
         val old = book(before)
         val after = old.xlsx?.write(tab, row, values, carry, like) ?: old.csv!!.write(row, values).encodeToByteArray()
         book(after).grid(tab) // must read back cleanly before it replaces the original
-        context.filesDir.resolve("last-backup").writeBytes(before)
+        if (uri.scheme != "file") context.filesDir.resolve("last-backup").writeBytes(before) // the demo has nothing worth keeping
         try {
             resolver.openOutputStream(uri, "wt")?.use { it.write(after) } ?: throw IOException()
         } catch (e: SecurityException) { throw UserError("This file is read-only. Choose a copy you can edit.")
         } catch (e: UnsupportedOperationException) { throw UserError("This file is read-only. Choose a copy you can edit.")
         } catch (e: IOException) { throw UserError("Couldn't save to the file. Check your connection and try again.") }
+    }
+}
+
+/** A made-up spreadsheet for trying Tally without an account. It's a private copy, so edits stay on the phone. */
+class DemoSource(context: Context) : SheetSource by FileSource(context, Uri.fromFile(file(context))) {
+    override suspend fun title() = "Tally demo"
+
+    companion object {
+        const val STORED = "demo"
+        private fun file(context: Context) = context.filesDir.resolve("demo.xlsx").also { if (!it.exists()) copy(context, it) }
+        private fun copy(context: Context, to: File) = context.assets.open("demo.xlsx").use { from -> to.outputStream().use { from.copyTo(it) } }
+        fun reset(context: Context) = copy(context, context.filesDir.resolve("demo.xlsx"))
     }
 }
 

@@ -6,6 +6,7 @@ import java.time.LocalDate
 data class Recent(val stored: String, val title: String, val tab: String, val opened: LocalDate) {
     /** Where it lives, in words. */
     val place: String get() = when {
+        stored == "demo" -> "Sample data"
         stored.startsWith("google:") -> "Google Sheets"
         "com.google.android.apps.docs" in stored -> "Google Drive"
         "com.microsoft.skydrive" in stored -> "OneDrive"

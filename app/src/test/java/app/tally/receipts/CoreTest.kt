@@ -324,6 +324,19 @@ class CoreTest {
         sheet.zip(ours).forEach { (a, b) -> assertEquals(a.from to a.to, b.from to b.to); assertEquals(a.amount, b.amount, 0.005) }
     }
 
+    @Test fun demoWorksFromStartToFinish() {
+        val x = Xlsx.open(File("src/main/assets/demo.xlsx").readBytes()); val g = x.grid("Expenses"); val s = SchemaDetector.detect(g)!!
+        assertEquals(12, Entry.all(g, s).size); assertEquals(emptyList<String>(), s.missingForDebts); assertEquals(setOf("Alex", "Jordan", "Priya", "Sam"), s.people.toSet())
+        val others = listOf(x.grid("People")); val h = Debts.history(g, s, others, today)
+        assertFalse(h.incomplete); assertEquals(emptyList<String>(), h.notes); assertEquals(0.0, h.now.values.sum(), 1e-6)
+        val emails = Reminders.contacts(others + g, h.balances.keys).emails
+        assertEquals(4, emails.size); assertTrue(emails.values.all { it.endsWith("@example.com") })
+        assertTrue(Reminders.owing(h).isNotEmpty())
+        // A new entry can be added and read back.
+        val row = s.nextRow(g); val after = Xlsx.open(x.write("Expenses", row, s.toRow(Draft(today, "Tea", 4.0, payers = listOf(Payer("Sam", null)), participants = listOf("Sam", "Alex"))), true, null)).grid("Expenses")
+        assertEquals(13, Entry.all(after, s).size)
+    }
+
     @Test fun fullScreenAdOnlyOnEveryThirdReceipt() {
         org.junit.Assert.assertEquals(listOf(false, false, true), (1..3).map { app.tally.receipts.ads.fullScreenAdDue(it) })
     }

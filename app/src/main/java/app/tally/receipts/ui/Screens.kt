@@ -113,6 +113,8 @@ private fun Connect(vm: TallyViewModel, onPickFile: () -> Unit) {
         Choice(painterResource(R.drawable.ic_sheet), "Choose a file", "Excel or CSV in Google Drive, OneDrive, Dropbox or on this phone", onPickFile)
         Spacer(Modifier.height(12.dp))
         Choice(painterResource(R.drawable.ic_link), "Paste a Google Sheets link", "For sheets made in Google Sheets") { linkOpen = true }
+        Spacer(Modifier.height(12.dp))
+        Choice(painterResource(R.drawable.ic_graph), "Try the demo", "A sample spreadsheet, with no sign-in needed", vm::tryDemo)
         if (vm.ui.sheets.isNotEmpty()) {
             Spacer(Modifier.height(28.dp))
             Text("Opened before", Modifier.padding(start = 4.dp, bottom = 4.dp).semantics { heading() }, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)

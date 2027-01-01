@@ -176,7 +176,7 @@ internal fun RemindersScreen(vm: TallyViewModel) {
         Row(Modifier.padding(horizontal = 8.dp)) { BackButton { vm.go(Screen.DEBTS) } }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
             Text("Email reminders", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-            Text(if (blocked) "Reminders are paused, because some entries can't be worked out and the amounts could be wrong. Fix those in the sheet first." else "Sent from your own Gmail to people who owe $1 or more.",
+            Text(if (blocked) "Reminders are paused, because some entries can't be worked out and the amounts could be wrong. Fix those in the sheet first." else if (vm.isDemo) "Sent from your own Gmail to people who owe $1 or more. This is the demo, so nothing is ever sent." else "Sent from your own Gmail to people who owe $1 or more.",
                 Modifier.padding(top = 8.dp, bottom = 18.dp), color = if (blocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.padding(18.dp)) {
