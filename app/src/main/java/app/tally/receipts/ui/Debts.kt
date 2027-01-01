@@ -4,10 +4,13 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -19,8 +22,12 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role as UiRole
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.input.KeyboardType
@@ -48,8 +55,12 @@ internal fun DebtsScreen(vm: TallyViewModel) {
     // A person keeps their colour for as long as they're shown, whoever else comes and goes.
     val slots = remember(h) { mutableStateMapOf<String, Int>().apply { h.people.take(4).forEachIndexed { i, n -> put(n, i) } } }
     var picked by remember(h) { mutableStateOf<LocalDate?>(null) }
+    var rates by rememberSaveable { mutableStateOf(false) }
+    if (rates) RatesSheet(vm) { rates = false }
+    var range by rememberSaveable { mutableStateOf(Range.ALL) }
+    val view = remember(h, range) { range.of(h, LocalDate.now()) }
     val colors = if (isSystemInDarkTheme()) DarkLines else LightLines
-    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+    Column(Modifier.fillMaxSize().insideEdges()) {
         Row(Modifier.padding(horizontal = 8.dp)) { BackButton { vm.go(Screen.HOME) } }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
             Text("Who owes what", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
@@ -68,8 +79,9 @@ internal fun DebtsScreen(vm: TallyViewModel) {
                         else h.currency?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
                     Spacer(Modifier.height(8.dp))
-                    DebtGraph(h, slots, colors, picked) { picked = it }
-                    Text("Above 0 owes the group, below 0 is owed. Drag across to look back.", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    DebtGraph(view, slots, colors, picked) { picked = it }
+                    Ranges(range) { r -> range = r; picked = null }
+                    Text("Above 0 owes the group, below 0 is owed. Drag across to look back.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             Spacer(Modifier.height(14.dp))
@@ -87,9 +99,25 @@ internal fun DebtsScreen(vm: TallyViewModel) {
             }
             if (h.people.size > 4) Text("Tap a name to show or hide its line. Up to four fit at once.", Modifier.padding(6.dp, 12.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             h.notes.forEach { Text(it, Modifier.padding(6.dp, 6.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            if (vm.ui.rates != null) TextButton({ rates = true }, enabled = vm.ui.busy == null) { Text("Exchange rates") }
             Spacer(Modifier.height(20.dp))
         }
         if (h.balances.isNotEmpty()) Box(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) { BigButton("Email reminders") { vm.go(Screen.REMINDERS) } }
+    }
+}
+
+/** Shares the width evenly, and scrolls instead of squeezing when the text is large. */
+@Composable
+private fun Ranges(selected: Range, onPick: (Range) -> Unit) = BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    val each = maxWidth / Range.entries.size
+    Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup()) {
+        Range.entries.forEach { r ->
+            val on = r == selected
+            Box(Modifier.widthIn(min = each).height(48.dp).clip(MaterialTheme.shapes.small).selectable(on, role = UiRole.RadioButton) { onPick(r) }.clearAndSetSemantics { contentDescription = r.spoken; this.selected = on; role = UiRole.RadioButton; onClick { onPick(r); true } }, Alignment.Center) {
+                Text(r.label, Modifier.clip(CircleShape).background(if (on) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent).padding(horizontal = 5.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.labelMedium, softWrap = false, color = if (on) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }
 
@@ -144,7 +172,7 @@ internal fun RemindersScreen(vm: TallyViewModel) {
     val d = vm.ui.debts ?: return; val s = vm.ui.reminders; val owing = remember(d) { Reminders.owing(d.history) }
     val drafts = d.reminders(s); var ask by remember { mutableStateOf<String?>(null) }; val idle = vm.ui.busy == null
     val blocked = d.history.incomplete
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+    Column(Modifier.fillMaxSize().insideEdges().imePadding()) {
         Row(Modifier.padding(horizontal = 8.dp)) { BackButton { vm.go(Screen.DEBTS) } }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
             Text("Email reminders", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)

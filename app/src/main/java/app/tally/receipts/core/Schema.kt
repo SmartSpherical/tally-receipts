@@ -32,8 +32,10 @@ data class Draft(
 )
 
 data class Schema(val headerRow: Int, val columns: List<Column>, val people: List<String>) {
-    fun of(role: Role) = columns.filter { it.role == role }
-    fun has(role: Role) = columns.any { it.role == role }
+    private val byRole = columns.groupBy { it.role }
+    private val typed = columns.filter { it.role != Role.CALCULATED }
+    fun of(role: Role) = byRole[role].orEmpty()
+    fun has(role: Role) = role in byRole
 
     /** With one payer column restricted to a list, only as many payers fit as there are columns. */
     val maxPayers: Int
@@ -41,6 +43,32 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
             of(Role.PAYER).size + of(Role.CO_PAYER).size else if (has(Role.PAYER)) 20 else 0
     val maxParticipants: Int
         get() = of(Role.PARTICIPANT).let { if (it.size == 1 && it[0].options.isEmpty()) 50 else it.size }
+
+    private val payerColumns = of(Role.PAYER) + of(Role.CO_PAYER)
+    private val amountColumns by lazy { of(Role.CO_PAYER).associateWith(::findAmountColumn) }
+    private fun amountColumn(payer: Column) = amountColumns[payer]
+
+    /** Where an extra payer's amount goes: beside their name, or under a matching "Paid 2" heading elsewhere. */
+    private fun findAmountColumn(payer: Column): Column? {
+        val amounts = of(Role.CO_AMOUNT)
+        return amounts.firstOrNull { it.index == payer.index + 1 }
+            ?: amounts.firstOrNull { a -> a.header.trim().equals("Paid ${payerColumns.indexOf(payer) + 1}", true) && of(Role.CO_PAYER).none { it.index == a.index - 1 } }
+    }
+
+    /** Whether the sheet can record what each of [payers] people paid, rather than just their names. */
+    fun holdsAmounts(payers: Int) = payers >= 2 && payerColumns.size >= payers && payerColumns.subList(1, payers).all { amountColumn(it) != null }
+
+    /** Headings to add so that [payers] people can each have an amount. */
+    fun missingFor(payers: Int): List<String> = (2..payers).flatMap { n ->
+        val column = payerColumns.getOrNull(n - 1)
+        listOfNotNull("Payer $n".takeIf { column == null }, "Paid $n".takeIf { column == null || amountColumn(column) == null })
+    }
+
+    /** Headings to add so that Tally can work out who owes what. */
+    val missingForDebts get() = listOfNotNull("Paid by".takeIf { !has(Role.PAYER) }, "Split between".takeIf { !has(Role.PARTICIPANT) })
+
+    /** The first column with nothing in or beyond it, where new headings can't disturb anything. */
+    fun freeColumn(grid: Grid) = maxOf(grid.width, grid.merges.maxOfOrNull { it.col1 + 1 } ?: 0, columns.maxOf { it.index } + 1)
 
     fun withRoles(overrides: Map<Int, Role>) =
         copy(columns = columns.map { c -> overrides[c.index]?.takeIf { c.role != Role.CALCULATED }?.let { c.copy(role = it) } ?: c })
@@ -59,25 +87,35 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
     }
 
     /** The typed part of a row, kept to tell later whether someone else has changed it. */
-    fun cells(grid: Grid, row: Int): Map<Int, Cell> = columns.filter { it.role != Role.CALCULATED }.associate { it.index to grid.cell(row, it.index) }
+    fun cells(grid: Grid, row: Int): Map<Int, Cell> = typed.associate { it.index to grid.cell(row, it.index) }
 
     fun unchanged(cells: Map<Int, Cell>, grid: Grid, row: Int) = cells.all { (c, was) ->
         grid.cell(row, c).let { now -> now.isFormula == was.isFormula && (was.isFormula || now.text == was.text) }
     }
 
     /** The reverse of [toRow]: what an existing row says. */
-    fun read(cells: Map<Int, Cell>): Draft {
-        fun cell(c: Column) = cells[c.index] ?: Cell()
+    fun read(cells: Map<Int, Cell>) = read(brief = false) { cells[it.index] ?: Cell.EMPTY }
+
+    /** Just the parts of a row that decide who owes what, which is much quicker over a long sheet. */
+    fun debtPart(grid: Grid, row: Int) = read(brief = true) { grid.cell(row, it.index) }
+
+    private fun day(s: String) = if (s.length < 10) null else runCatching { LocalDate.parse(s) }.getOrNull()
+
+    private fun read(brief: Boolean, cell: (Column) -> Cell): Draft {
         fun text(role: Role) = of(role).firstOrNull()?.let { cell(it).text.trim() } ?: ""
-        fun num(role: Role) = of(role).firstOrNull()?.let(::cell)?.let { it.number ?: parseMoney(it.text) }
-        fun names(cols: List<Column>) = if (cols.size == 1 && cols[0].options.isEmpty()) cell(cols[0]).text.split(',', ';', '&') else cols.map { cell(it).text }
+        fun num(role: Role) = of(role).firstOrNull()?.let(cell)?.let { it.number ?: parseMoney(it.text) }
+        // A column without a dropdown may hold several names, even if more columns were added later.
+        fun names(cols: List<Column>) = cols.flatMap { c -> if (c.options.isEmpty() && (cols.size == 1 || c.role == Role.PAYER)) cell(c).text.split(',', ';', '&') else listOf(cell(c).text) }
         fun List<String>.clean() = map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        val payerCols = of(Role.PAYER) + of(Role.CO_PAYER)
-        val amounts = of(Role.CO_PAYER).associate { c -> cell(c).text.trim() to columns.firstOrNull { it.index == c.index + 1 && it.role == Role.CO_AMOUNT }?.let(::cell)?.takeIf { !it.isFormula }?.number }
+        val payerCols = payerColumns
+        val amounts = of(Role.CO_PAYER).associate { c -> cell(c).text.trim() to amountColumn(c)?.let(cell)?.takeIf { !it.isFormula }?.number }
+        val payers = names(payerCols).clean().mapIndexed { i, n -> Payer(n, if (i == 0) null else amounts[n]) }
+        val participants = names(of(Role.PARTICIPANT)).clean()
+        if (brief) return Draft(day(text(Role.DATE)), total = num(Role.AMOUNT), currency = text(Role.CURRENCY).ifEmpty { null }, payers = payers, participants = participants)
         return Draft(
-            date = runCatching { LocalDate.parse(text(Role.DATE)) }.getOrNull(), merchant = text(Role.DESCRIPTION), total = num(Role.AMOUNT),
+            date = day(text(Role.DATE)), merchant = text(Role.DESCRIPTION), total = num(Role.AMOUNT),
             currency = text(Role.CURRENCY).ifEmpty { null }, subtotal = num(Role.SUBTOTAL), tax = num(Role.TAX), tip = num(Role.TIP), payment = text(Role.PAYMENT),
-            payers = names(payerCols).clean().mapIndexed { i, n -> Payer(n, if (i == 0) null else amounts[n]) }, participants = names(of(Role.PARTICIPANT)).clean(),
+            payers = payers, participants = participants,
             extras = columns.filter { it.role == Role.OTHER || it.role == Role.CATEGORY }.associate { it.index to cell(it).text.trim() }.filterValues { it.isNotEmpty() },
         )
     }
@@ -103,6 +141,8 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
         while (last + 1 in all) last++
         val next = nextRow(grid)
         return columns.filter { it.index in first..last && it.role != Role.CALCULATED && it.role != Role.IGNORE }.map { it.index }
+            // Extra payers belong to the entry even when their columns were added past a table to the side.
+            .plus((of(Role.CO_PAYER) + of(Role.CO_PAYER).mapNotNull(::amountColumn)).map { it.index }).distinct()
             .filter { c -> grid.cell(row, c).let { !it.isBlank || it.isFormula } && grid.cell(next, c).let { it.isBlank && !it.isFormula } }
             .associateWith { Value.Clear }
     }
@@ -121,7 +161,7 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
         else d.payers.zip(payerCols).forEach { (p, c) ->
             out[c.index] = Value.Text(p.name)
             if (c.role == Role.CO_PAYER && p.amount != null)
-                columns.firstOrNull { it.index == c.index + 1 && it.role == Role.CO_AMOUNT }?.let { out[it.index] = Value.Number(p.amount) }
+                amountColumn(c)?.let { out[it.index] = Value.Number(p.amount) }
         }
         val who = of(Role.PARTICIPANT)
         require(d.participants.size <= maxParticipants || who.isEmpty()) { "This sheet has room for $maxParticipants people." }
@@ -140,6 +180,7 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
 object SchemaDetector {
     private fun rx(s: String) = Regex(s, RegexOption.IGNORE_CASE)
     private val rules = listOf(
+        Role.CO_AMOUNT to rx("^paid\\s*[2-9]$"),
         Role.CO_PAYER to rx("\\b(payer\\s*[2-9]|co-?payer|also paid by|(second|other|additional|extra) payers?)\\b"),
         Role.PARTICIPANT to rx("\\b(paid for|split|shared (with|by|between)|participants?|debtors?|owed by|who owes|for whom|attendees|beneficiar(y|ies)|members|people)\\b"),
         Role.PAYER to rx("\\b(paid by|payers?|who paid|buyer|purchased by|bought by|spent by|cardholder|creditor|employee)\\b|^(name|person|who|by)$"),
@@ -197,7 +238,8 @@ object SchemaDetector {
 
         val nameCols = cols.filter { it.role in setOf(Role.PAYER, Role.CO_PAYER, Role.PARTICIPANT) }
         val people = (nameCols.flatMap { it.options } + nameCols.flatMap { col ->
-            (headerRow + 1..grid.rows.lastIndex).map { grid.cell(it, col.index) }.filter { !it.isFormula }.flatMap { it.text.split(',', ';', '&') }
+            // The same few names fill a long sheet, so each different cell is only looked at once.
+            (headerRow + 1..grid.rows.lastIndex).mapNotNullTo(linkedSetOf()) { r -> grid.cell(r, col.index).takeIf { !it.isFormula }?.text }.flatMap { it.split(',', ';', '&') }
         }).map { it.trim() }.filter { it.isNotEmpty() && it.toDoubleOrNull() == null }.distinctBy { it.lowercase() }.take(60)
         // Learn categories already in use when the sheet has no dropdown for them.
         val finished = cols.map { c ->

@@ -41,15 +41,25 @@ class Ads(private val activity: Activity) {
     private var bannerRequested = false
 
     private var ready by mutableStateOf(false)
+    /** True once ads have been paid away. */
+    private var off by mutableStateOf(false)
+    private var started = false
     var bannerHeight by mutableStateOf<Dp>(0.dp); private set
     var banner by mutableStateOf<AdView?>(null); private set
 
     /** Whether the law asks for a way to change the consent answer later; the menu then offers it. */
     var privacyChoices by mutableStateOf(false); private set
 
-    fun start() {
+    /** Called whenever it's known whether ads have been removed. Someone who has paid gets no ad or consent form at all. */
+    fun update(removed: Boolean) {
+        off = removed
+        if (removed) { destroy(); bannerHeight = 0.dp; bannerRequested = false; privacyChoices = false }
+        else if (!started) { started = true; start() } else if (ready) loadFullScreen()
+    }
+
+    private fun start() {
         val finish = {
-            privacyChoices = consent.privacyOptionsRequirementStatus == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
+            privacyChoices = !off && consent.privacyOptionsRequirementStatus == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
             if (consent.canRequestAds()) begin()
         }
         consent.requestConsentInfoUpdate(activity, ConsentRequestParameters.Builder().build(),
@@ -61,7 +71,7 @@ class Ads(private val activity: Activity) {
     fun showPrivacyChoices() = UserMessagingPlatform.showPrivacyOptionsForm(activity) {}
 
     private fun begin() {
-        if (beginning) return
+        if (beginning || off) return
         beginning = true
         // Off the main thread, as starting the ad system can hold up the screen.
         val context: Context = activity.applicationContext
@@ -72,7 +82,7 @@ class Ads(private val activity: Activity) {
 
     /** Loads the banner once, for the width it will fill. Takes no space until an ad arrives. */
     fun loadBanner(widthDp: Int) {
-        if (!ready || bannerRequested) return
+        if (!ready || off || bannerRequested) return
         bannerRequested = true
         val size = AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(activity, widthDp)
         banner = AdView(activity).apply {
@@ -87,13 +97,13 @@ class Ads(private val activity: Activity) {
         }
     }
 
-    val canShowBanner get() = ready
+    val canShowBanner get() = ready && !off
 
     private fun loadFullScreen() {
-        if (!ready || loading || fullScreen != null) return
+        if (!ready || off || loading || fullScreen != null) return
         loading = true
         InterstitialAd.load(activity, BuildConfig.AD_INTERSTITIAL, AdRequest.Builder().build(), object : InterstitialAdLoadCallback() {
-            override fun onAdLoaded(ad: InterstitialAd) { fullScreen = ad; loading = false }
+            override fun onAdLoaded(ad: InterstitialAd) { loading = false; if (!off) fullScreen = ad }
             override fun onAdFailedToLoad(error: LoadAdError) { loading = false }
         })
     }
@@ -103,6 +113,7 @@ class Ads(private val activity: Activity) {
      * loaded, nothing waits: the count stays and the next saved receipt tries again.
      */
     fun receiptSaved() {
+        if (off) return
         val count = prefs.getInt(COUNT, 0) + 1
         prefs.edit { putInt(COUNT, count) }
         val ad = fullScreen

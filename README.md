@@ -7,9 +7,13 @@ An Android app that reads a receipt and adds it to your spreadsheet, whatever co
 - **Scans on the phone.** Text recognition is free and on-device. Receipt photos are never uploaded.
 - **Adapts to your columns.** It finds the header row and matches columns such as date, merchant, total, currency, tax, tip, category, who paid and who it's split between. Correct any guess under *Match columns*.
 - **Knows your people.** Names come from the sheet's dropdown lists, or from names already entered.
-- **Shared bills.** Pick several payers, and give an extra payer a custom amount if the sheet has a column for it.
-- **Who owes what.** A line graph of everyone's balance over time, worked out from who paid and who each expense was split between. It also reads a repayments table (sender, amount, receiver) and a currency and rate table if the sheet has them on other tabs.
+- **Shared bills.** Pick several payers and set what each one covered, in money or as a percentage. Anyone left blank covers an even part of the rest.
+- **Missing a column?** If the sheet has nowhere to record something, Tally offers to add the columns after everything already there. It asks first, and you can undo it.
+- **Who owes what.** A line graph of everyone's balance, from the last day to all time, worked out from who paid and who each expense was split between. It also reads a repayments table (sender, amount, receiver) and a currency and rate table if the sheet has them on other tabs.
+- **Several currencies.** Uses your sheet's exchange rates, or ones you set in the app.
 - **Email reminders.** Sends people who owe $1 or more a note from your own Gmail, when you tap or automatically every day or week. Off until you turn it on, and only to addresses you've confirmed.
+- **Sort and filter.** Order entries by date, price, name or payer, and narrow them by date, price, people, category, currency or any text.
+- **Switch spreadsheets.** Tap the spreadsheet's name to go back to one you've opened before.
 - **Careful with your file.** It re-reads the sheet before saving, writes only the cells it needs to, keeps formulas and formatting, and offers Undo.
 - **Fix mistakes.** Tap a saved entry to edit or delete it. Only the cells you change are rewritten, and deleting clears the row without moving the others.
 
@@ -48,6 +52,8 @@ Nothing needs to be added to the code. An app signed with a different key needs 
 
 - Scanned text is a first guess. Check the total before saving.
 - Receipts in Latin-script languages only. Items are not split out line by line.
+- Up to 50,000 rows and 200 columns per tab.
+- New columns aren't included in the sheet's own formulas until you update them.
 - `.xls`, password-protected files and Excel's row-expanding Tables are not supported.
 - The camera scanner needs Google Play services. Without it, use the photo button.
 

@@ -5,7 +5,16 @@ import java.time.LocalDate
 class Csv(text: String) {
     private val body = text.removePrefix("\uFEFF")
     private val newline = if ("\r\n" in body) "\r\n" else "\n"
-    private val delimiter = body.lineSequence().firstOrNull().orEmpty().let { l -> listOf(',', ';', '\t').maxByOrNull { d -> l.count { it == d } }!! }
+    private val delimiter = separator()
+
+    /** The one that divides the most of the first lines into the same number of parts, as a title may come before the headings. */
+    private fun separator(): Char {
+        val lines = body.lineSequence().filter { it.isNotBlank() }.take(20).toList()
+        return listOf(',', ';', '\t').maxByOrNull { d ->
+            val counts = lines.map { l -> var quoted = false; l.count { if (it == '"') quoted = !quoted; it == d && !quoted } }.filter { it > 0 }
+            counts.groupingBy { it }.eachCount().maxOfOrNull { (n, times) -> n * times } ?: 0
+        }!!
+    }
     private val rows = parse()
 
     private fun parse(): MutableList<MutableList<String>> {
@@ -28,7 +37,10 @@ class Csv(text: String) {
     }
 
     fun grid(name: String) = Grid(name, rows.map { r -> r.map { s ->
-        Cell(s, s.trim().toDoubleOrNull(), false, runCatching { LocalDate.parse(s.trim()) }.isSuccess)
+        val t = s.trim(); val first = t.firstOrNull()
+        // Checked cheaply first: trying to read every word as a number and a date is slow in a long file.
+        Cell(s, if (first != null && (first.isDigit() || first in "+-.")) t.toDoubleOrNull() else null, false,
+            t.length == 10 && t[4] == '-' && t[7] == '-' && runCatching { LocalDate.parse(t) }.isSuccess)
     } })
 
     fun raw(row: Int, columns: Set<Int>): Map<Int, Value> = columns.associateWith { Value.Raw(rows.getOrNull(row)?.getOrNull(it) ?: "") }

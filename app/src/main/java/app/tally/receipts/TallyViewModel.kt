@@ -14,7 +14,11 @@ import app.tally.receipts.core.*
 import app.tally.receipts.data.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -24,7 +28,11 @@ import java.util.Locale
 enum class Screen { CONNECT, HOME, DEBTS, REMINDERS, REVIEW, COLUMNS }
 
 /** [row] counts from 1, as the sheet shows it. [cells] is what the row held when it was read. */
-data class Entry(val row: Int, val title: String, val subtitle: String, val amount: String, val cells: Map<Int, Cell>)
+/** An entry's second line in the list. */
+val Entry.subtitle get() = listOfNotNull(dateText?.let(::niceDate), payers.joinToString(" + ").ifEmpty { null }?.let { "$it paid" }).joinToString("  ·  ")
+val Entry.amount get() = total?.let { String.format(Locale.getDefault(), "%,.2f", it) } ?: ""
+/** Names the currency when it isn't the one most of the sheet is in. */
+fun Entry.amount(rates: Rates?) = if (rates == null || amount.isEmpty() || currency == null || currency == rates.base) amount else "$amount $currency"
 
 /** What's on the review screen. Everything is text while it is being edited. */
 data class Form(
@@ -35,10 +43,12 @@ data class Form(
     val total: String = "",
     val currency: String = "",
     val payers: List<String> = emptyList(),
+    /** What was typed for each payer: money, or a percentage of the total when [inPercent]. */
     val payerAmounts: Map<String, String> = emptyMap(),
     val participants: List<String> = emptyList(),
     val extras: Map<Int, String> = emptyMap(),
     val fromPhoto: Boolean = false,
+    val inPercent: Boolean = false,
 )
 
 data class UiState(
@@ -48,7 +58,16 @@ data class UiState(
     val tab: String = "",
     val tabs: List<String> = emptyList(),
     val schema: Schema? = null,
+    /** Every entry in the tab, and the ones showing once sorted and filtered. */
     val recent: List<Entry> = emptyList(),
+    val shown: List<Entry> = emptyList(),
+    val choices: Choices = Choices(emptyList()),
+    val sort: Sort = Sort.ADDED,
+    val filter: Filter = Filter(),
+    /** Null until known, or when the whole tab is in one currency. */
+    val rates: Rates? = null,
+    /** Spreadsheets opened before, latest first. */
+    val sheets: List<Recent> = emptyList(),
     val nextRow: Int = 0,
     val form: Form = Form(),
     /** The saved entry on the review screen and what it said at first, or null for a new receipt. */
@@ -76,12 +95,25 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     private var saved: Saved? = null
     private var retry: (() -> Unit)? = null
     private var job: Job? = null
+    /** Who owes what, worked out while the sheet is on screen so it opens straight away. */
+    private var ahead: Deferred<DebtSnapshot>? = null
+    private var checking: Job? = null
+    private var arranging: Job? = null
+    private var choosing: Job? = null
+    private var grid: Grid? = null
+    /** The spreadsheet the filter was set on. */
+    private var filtered: String? = null
+    /** False while the balances showing are from before the sheet was last read. */
+    private var confirmed = true
 
     init {
         if (ledger.automatic != null) Mail.schedule(app, on = true, fresh = false)
+        ui = ui.copy(sort = Sort.entries.firstOrNull { it.name == prefs.getString("sort", null) } ?: Sort.ADDED)
         prefs.getString("source", null)?.let { stored ->
             source = ledger.open(stored)
             ui = ui.copy(screen = Screen.HOME, title = prefs.getString("title", "")!!, tab = prefs.getString("tab", "")!!)
+            if (ledger.recents.isEmpty()) ledger.opened(Recent(stored, ui.title, ui.tab, LocalDate.now()))
+            ui = ui.copy(sheets = ledger.recents)
             refresh()
         }
     }
@@ -94,6 +126,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: NeedsConsent) { retry = { run(label, block) }; ui = ui.copy(consent = e.intent)
             } catch (e: UserError) { say(e.message!!)
             } catch (e: IllegalArgumentException) { say(e.message ?: "Something in this sheet couldn't be read.")
+            } catch (e: OutOfMemoryError) { say("This spreadsheet is too big for this phone's memory.")
             } catch (e: Exception) { android.util.Log.e("Tally", label, e); say("Something went wrong. Nothing else was changed.")
             } finally { ui = ui.copy(busy = null) }
         }
@@ -102,6 +135,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     private fun say(text: String, undo: Boolean = false) {
         ui = if (ui.screen == Screen.HOME && ui.schema == null) ui.copy(loadError = text) else ui.copy(message = text, undoable = undo)
     }
+    fun tell(text: String) { ui = ui.copy(message = text, undoable = false) }
     fun messageShown() { ui = ui.copy(message = null, undoable = false) }
     fun savedSeen() { ui = ui.copy(justSaved = false) }
     fun go(screen: Screen) { ui = ui.copy(screen = screen) }
@@ -122,35 +156,67 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     }
     private fun connect(stored: String) = run("Opening your spreadsheet") {
         val s = ledger.open(stored); val title = s.title(); val tabs = s.tabs()
-        // Start on the tab that looks most like an expense list.
-        val best = tabs.mapNotNull { t -> runCatching { s.grid(t) }.onFailure { if (it is NeedsConsent || it is UserError) throw it }.getOrNull()?.let { g -> SchemaDetector.detect(g)?.let { Triple(t, g, it) } } }
-            .maxByOrNull { (t, _, sc) -> sc.columns.filter { it.role !in setOf(Role.OTHER, Role.IGNORE, Role.CALCULATED) }.map { it.role }.distinct().size * 2 + (if (Regex("expense|receipt|transaction|spend", RegexOption.IGNORE_CASE).containsMatchIn(t)) 3 else 0) }
-            ?: throw UserError("No tab in this file has a header row with things like Date, Item and Amount. Add one, then try again.")
+        // Go back to the tab it was left on, or else the one that looks most like an expense list.
+        val last = ledger.recents.firstOrNull { it.stored == stored }?.tab?.takeIf { it in tabs }?.let { t -> s.grid(t).takeIf { ledger.schema(stored, t, it) != null }?.let { t to it } }
+        val (tab, grid) = last ?: best(s, tabs)
         source = s
+        saved = null // undo only ever applies to the sheet it came from
         prefs.edit { putString("source", stored); putString("title", title) }
-        ui = ui.copy(title = title, tabs = tabs, screen = Screen.HOME)
-        show(best.first, best.second)
+        ui = ui.copy(title = title, tabs = tabs, screen = Screen.HOME, undoable = false)
+        show(tab, grid)
+    }
+    private suspend fun best(s: SheetSource, tabs: List<String>): Pair<String, Grid> {
+        val tops = s.previews(tabs)
+        val tab = withContext(Dispatchers.Default) { tabs.zip(tops).mapNotNull { (t, g) -> g?.let(SchemaDetector::detect)?.let { t to it } } }
+            .maxByOrNull { (t, sc) -> sc.columns.filter { it.role !in setOf(Role.OTHER, Role.IGNORE, Role.CALCULATED) }.map { it.role }.distinct().size * 2 + (if (Regex("expense|receipt|transaction|spend", RegexOption.IGNORE_CASE).containsMatchIn(t)) 3 else 0) }
+            ?.first ?: throw UserError("No tab in this file has a header row with things like Date, Item and Amount. Add one, then try again.")
+        return tab to s.grid(tab)
+    }
+
+    val current: String? get() = prefs.getString("source", null)
+    fun openRecent(sheet: Recent) { if (sheet.stored == current && ui.schema != null) go(Screen.HOME) else connect(sheet.stored) }
+    fun forget(sheet: Recent) {
+        if (ledger.automatic?.first == sheet.stored) return say("Automatic reminders are on for this spreadsheet. Turn them off before removing it.")
+        ledger.forget(sheet.stored); ui = ui.copy(sheets = ledger.recents)
     }
 
     fun refresh() = run("Updating") {
         val s = source ?: return@run
-        val tabs = s.tabs(); ui = ui.copy(tabs = tabs)
-        show(ui.tab, s.grid(ui.tab))
+        // If the tab has gone, still list the others to choose from.
+        val (tabs, grid) = try { s.load(ui.tab) } catch (e: UserError) { runCatching { ui = ui.copy(tabs = s.tabs()) }; throw e }
+        ui = ui.copy(tabs = tabs)
+        show(ui.tab, grid)
     }
     fun chooseTab(tab: String) = run("Opening $tab") { show(tab, source!!.grid(tab)) }
 
     private suspend fun show(tab: String, grid: Grid) {
         val schema = schemaOf(tab, grid) ?: throw UserError("\"$tab\" has no header row with things like Date, Item and Amount.")
+        // A filter belongs to the tab it was made for.
+        val same = tab == ui.tab && filtered == stored
+        val filter = if (same) ui.filter else Filter(); val rates = if (same) ui.rates else null
+        val sort = ui.sort.takeIf { it.needs == null || schema.has(it.needs) } ?: Sort.ADDED
         val next = schema.nextRow(grid)
-        fun text(r: Int, role: Role) = schema.of(role).mapNotNull { c -> grid.cell(r, c.index).text.trim().ifEmpty { null } }
-        val recent = (next - 1 downTo schema.headerRow + 1).asSequence().filter { schema.isEntry(grid, it) }.take(MAX_ENTRIES).map { r ->
-            val amount = schema.of(Role.AMOUNT).firstOrNull()?.let { grid.cell(r, it.index).number }?.let { String.format(Locale.getDefault(), "%,.2f", it) } ?: ""
-            val who = (text(r, Role.PAYER) + text(r, Role.CO_PAYER)).joinToString(" + ")
-            Entry(r + 1, text(r, Role.DESCRIPTION).firstOrNull() ?: "Row ${r + 1}", listOfNotNull(text(r, Role.DATE).firstOrNull()?.let(::niceDate), who.ifEmpty { null }?.let { "$it paid" }).joinToString("  ·  "), amount, schema.cells(grid, r))
-        }.toList()
+        val recent = withContext(Dispatchers.Default) { Entry.all(grid, schema, next) }
+        val shown = withContext(Dispatchers.Default) { sort.of(filter.of(recent, rates), rates) }
+        arranging?.cancel(); this.grid = grid; filtered = stored
         prefs.edit { putString("tab", tab) }
-        ui = ui.copy(tab = tab, schema = schema, nextRow = next, recent = recent, loadError = null)
+        ledger.opened(Recent(stored, ui.title, tab, LocalDate.now()))
+        ui = ui.copy(sheets = ledger.recents, tab = tab, schema = schema, nextRow = next, recent = recent, shown = shown, sort = sort, filter = filter, rates = rates, loadError = null)
+        prepareDebts(); prepareChoices()
     }
+
+    /** Sorting and filtering happen off the main thread, as a sheet can have tens of thousands of entries. */
+    private fun arrange(sort: Sort = ui.sort, filter: Filter = ui.filter) {
+        val all = ui.recent; val rates = ui.rates
+        ui = ui.copy(sort = sort, filter = filter)
+        arranging?.cancel()
+        arranging = viewModelScope.launch {
+            val shown = withContext(Dispatchers.Default) { sort.of(filter.of(all, rates), rates) }
+            ui = ui.copy(shown = shown)
+        }
+    }
+    fun sort(by: Sort) { prefs.edit { putString("sort", by.name) }; arrange(sort = by) }
+    fun filter(change: (Filter) -> Filter) = arrange(filter = change(ui.filter))
 
     private suspend fun schemaOf(tab: String, grid: Grid) = ledger.schema(stored, tab, grid)
 
@@ -161,15 +227,74 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         stored.put("${column.index}|${column.header}", role.name)
         prefs.edit { putString(key, stored.toString()) }
         ui = ui.copy(schema = schema.withRoles(mapOf(column.index to role)))
+        prepareDebts()
+        // The list reads from these columns too.
+        val grid = grid ?: return; val now = ui.schema!!
+        arranging?.cancel()
+        arranging = viewModelScope.launch {
+            val sort = ui.sort.takeIf { it.needs == null || now.has(it.needs) } ?: Sort.ADDED
+            val recent = withContext(Dispatchers.Default) { Entry.all(grid, now) }
+            ui = ui.copy(recent = recent, shown = withContext(Dispatchers.Default) { sort.of(recent) }, sort = sort, filter = Filter(), rates = null)
+            prepareChoices()
+        }
     }
 
     // ----- Debts and reminders -----
 
     fun openDebts() = run("Working out who owes what") {
-        val s = source ?: return@run
-        val d = ledger.debts(s, stored, ui.tab); val saved = ledger.reminders(stored, ui.tab)
+        val s = source ?: return@run; val sheet = stored; val tab = ui.tab
+        checking?.cancel()
+        val early = ahead?.let { try { it.await() } catch (e: Throwable) { currentCoroutineContext().ensureActive(); null } }
+        confirmed = early == null
+        showDebts(early ?: ledger.debts(s, sheet, tab))
+        // The sheet may have changed since, so read it again while the balances are already showing.
+        if (early != null) checking = viewModelScope.launch {
+            try {
+                val now = ledger.debts(s, sheet, tab)
+                if (source !== s || ui.tab != tab || (ui.screen != Screen.DEBTS && ui.screen != Screen.REMINDERS)) return@launch
+                if (now != ui.debts) { if (ui.busy != null) return@launch; showDebts(now, ui.screen) }
+                confirmed = true
+            } catch (e: CancellationException) { throw e
+            } catch (e: Throwable) { if (ui.screen == Screen.DEBTS) tell("Couldn't check the sheet for newer entries. These balances are from when it was last opened.") }
+        }
+    }
+
+    /** What there is to filter by, gathered once the list is already showing. */
+    private fun prepareChoices() {
+        choosing?.cancel()
+        val all = ui.recent
+        val s = source; val sheet = stored; val tab = ui.tab; val tabs = ui.tabs
+        choosing = viewModelScope.launch {
+            val found = withContext(Dispatchers.Default) { Choices(all) }; ui = ui.copy(choices = found)
+            val rates = if (found.currencies.size < 2 || s == null) null else {
+                // Without the sheet's own table, rates set in Tally still work.
+                val others = try { s.previews(tabs - tab).filterNotNull() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
+                withContext(Dispatchers.Default) { Rates.find(others, all.mapNotNull { it.currency }, ledger.rates(sheet)) }
+            }
+            if (rates != ui.rates) { ui = ui.copy(rates = rates); arrange() }
+        }
+    }
+
+    /** Uses these rates from now on, for this spreadsheet only. */
+    fun setRates(own: Map<String, Double>) {
+        val rates = ui.rates ?: return; val base = rates.base ?: return
+        ledger.save(stored, OwnRates(base, own))
+        ui = ui.copy(rates = rates.copy(own = own)); arrange(); prepareDebts()
+        if (ui.screen == Screen.DEBTS) openDebts()
+    }
+
+    private fun prepareDebts() {
+        ahead?.cancel(); ahead = null
+        val s = source ?: return; val sheet = stored; val tab = ui.tab
+        // Reading many Google tabs just in case would use up the number of requests Google allows.
+        if (ui.schema?.missingForDebts?.isEmpty() != true || (sheet.startsWith("google:") && ui.tabs.size > 12)) return
+        ahead = viewModelScope.async { ledger.debts(s, sheet, tab) }
+    }
+
+    private fun showDebts(d: DebtSnapshot, screen: Screen = Screen.DEBTS) {
+        val saved = ledger.reminders(stored, ui.tab)
         val people = d.history.people.map { n -> saved.people.firstOrNull { it.name == n } ?: d.contacts.emails[n].let { ReminderPerson(n, it ?: "", it != null && n !in d.contacts.optedOut) } }
-        ui = ui.copy(screen = Screen.DEBTS, debts = d, reminders = saved.copy(people = people))
+        ui = ui.copy(screen = screen, debts = d, reminders = saved.copy(people = people))
     }
     fun setReminders(change: (ReminderSettings) -> ReminderSettings) { ui = ui.copy(reminders = change(ui.reminders)); ledger.save(stored, ui.tab, ui.reminders) }
 
@@ -185,6 +310,10 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     fun sendReminders() {
         val d = ui.debts ?: return; setReminders { it }
         run("Sending reminders") {
+            if (!confirmed) {
+                val now = ledger.debts(source ?: return@run, stored, ui.tab); confirmed = true
+                if (now != d) { showDebts(now, Screen.REMINDERS); throw UserError("The sheet has changed, so nothing was sent. Check the new amounts, then send again.") }
+            }
             val n = try { Mail.sendAll(getApplication(), ledger, stored, ui.tab, d, onlyDue = false) } finally {
                 ui = ui.copy(reminders = ledger.reminders(stored, ui.tab))
             }
@@ -234,6 +363,17 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         return Form(d.date, "", d.merchant, d.total?.let(::money) ?: "", currency, listOfNotNull(me).take(s.maxPayers), extras = extras, fromPhoto = photo)
     }
 
+    /** What each payer covers, or null when there's nothing to divide or nowhere to record it. */
+    fun shares(f: Form = ui.form): Shares? {
+        val total = parseMoney(f.total) ?: return null
+        if (ui.schema?.holdsAmounts(f.payers.size) != true) return null
+        return Share.split(total, f.payers.map { f.payerAmounts[it] }, f.inPercent)
+    }
+    fun sharesInPercent(on: Boolean) = edit { f ->
+        val total = parseMoney(f.total)
+        if (on == f.inPercent) f else f.copy(inPercent = on, payerAmounts = if (total == null) emptyMap() else f.payerAmounts.mapValues { Share.convert(total, it.value, on) })
+    }
+
     /** The first thing stopping this receipt from being saved, in words. */
     fun problem(): String? {
         val s = ui.schema ?: return null; val f = ui.form; val total = parseMoney(f.total)
@@ -244,8 +384,25 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             s.has(Role.AMOUNT) && total == null && (was == null || parseMoney(was.total) != null) -> "Enter the total"
             s.has(Role.PAYER) && f.payers.isEmpty() && was?.payers?.isEmpty() != true -> "Choose who paid"
             s.has(Role.PARTICIPANT) && f.participants.isEmpty() && was?.participants?.isEmpty() != true -> "Choose who it's split between"
-            total != null && f.payers.drop(1).sumOf { f.payerAmounts[it]?.let(::parseMoney) ?: 0.0 } > total + 0.005 -> "Payers add up to more than the total"
-            else -> null
+            s.has(Role.PAYER) && f.payers.size > s.maxPayers && f.payers != was?.payers -> if (s.maxPayers == 1) "This sheet has room for 1 payer" else "This sheet has room for ${s.maxPayers} payers"
+            else -> shares()?.problem
+        }
+    }
+
+    /** Adds headings the sheet lacks, after everything already in it. What's on the review screen is kept. */
+    fun addColumns(missing: (Schema) -> List<String>, then: () -> Unit = {}) {
+        val shown = ui.schema ?: return; val s = source ?: return; val tab = ui.tab
+        run("Adding columns") {
+            val (grid, schema) = reread(s, shown)
+            val names = missing(schema); val first = schema.freeColumn(grid)
+            if (names.isEmpty()) { show(tab, grid); then(); return@run } // someone has added them already
+            if (first + names.size > MAX_COLUMNS) throw UserError("This tab is too wide for more columns.")
+            val headings = names.mapIndexed { i, n -> first + i to Value.Text(n) }.toMap()
+            s.addHeadings(tab, schema.headerRow, headings, schema.columns.last { it.header.isNotEmpty() }.index)
+            saved = Saved(tab, schema.headerRow, headings, headings.mapValues { Value.Clear }, "Columns removed")
+            show(tab, s.grid(tab))
+            if (missing(ui.schema!!).isNotEmpty()) throw UserError("The columns were added, but Tally can't tell what they're for. Set them in Match columns.")
+            then(); say("Added ${names.joinToString(" and ")}", undo = true)
         }
     }
 
@@ -258,11 +415,21 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         return grid to schema
     }
 
+    /**
+     * The sheet only has amounts for extra payers; the first covers the rest. Someone left blank stays blank,
+     * which means an even part of what's left, unless the first payer's own amount decides theirs.
+     */
+    private fun payers(f: Form): List<Payer> {
+        val shares = shares(f)?.takeIf { it.problem == null }?.amounts
+        fun typed(n: String) = !f.payerAmounts[n].isNullOrBlank()
+        return f.payers.mapIndexed { i, n -> Payer(n, if (i > 0 && (typed(n) || typed(f.payers[0]))) shares?.get(i) else null) }
+    }
+
     private fun draft(f: Form, schema: Schema): Draft {
         fun num(role: Role) = schema.of(role).firstOrNull()?.let { f.extras[it.index] }?.let(::parseMoney)
         return Draft(f.date, f.merchant, parseMoney(f.total), f.currency, num(Role.SUBTOTAL), num(Role.TAX), num(Role.TIP),
             schema.of(Role.PAYMENT).firstOrNull()?.let { f.extras[it.index] } ?: "",
-            f.payers.mapIndexed { i, n -> Payer(n, if (i == 0) null else f.payerAmounts[n]?.let(::parseMoney)) }, f.participants, f.extras)
+            payers(f), f.participants, f.extras)
     }
 
     /** Changes one saved entry, after checking that its row still holds what was shown. */
@@ -302,7 +469,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             s.write(ui.tab, row, values)
             saved = Saved(ui.tab, row, values, values.mapValues { Value.Clear }, "Removed")
             prefs.edit { f.payers.firstOrNull()?.let { putString("payer", it) }; putString("currency", f.currency) }
-            ui = ui.copy(screen = Screen.HOME, form = Form())
+            ui = ui.copy(screen = Screen.HOME, form = Form(), filter = Filter()) // so the new entry is never hidden
             show(ui.tab, s.grid(ui.tab))
             say("Added to row ${row + 1}", undo = true)
             ui = ui.copy(justSaved = true)
@@ -322,7 +489,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
-private const val MAX_ENTRIES = 500
+private const val MAX_COLUMNS = 200
 
 fun niceDate(iso: String): String = runCatching {
     LocalDate.parse(iso).let { d -> d.format(java.time.format.DateTimeFormatter.ofPattern(if (d.year == LocalDate.now().year) "MMM d" else "MMM d, yyyy")) }

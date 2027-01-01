@@ -39,12 +39,14 @@ import app.tally.receipts.*
 import app.tally.receipts.R
 import app.tally.receipts.ads.Ads
 import app.tally.receipts.ads.BannerAd
+import app.tally.receipts.ads.RemoveAds
 import app.tally.receipts.core.*
 import java.time.Instant
 import java.time.ZoneOffset
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TallyApp(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -> Unit, onPickFile: () -> Unit) {
+fun TallyApp(vm: TallyViewModel, ads: Ads, removeAds: RemoveAds, onScan: () -> Unit, onPhoto: () -> Unit, onPickFile: () -> Unit) {
     val ui = vm.ui
     val snack = remember { SnackbarHostState() }
     LaunchedEffect(ui.message) {
@@ -62,14 +64,14 @@ fun TallyApp(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -> Un
             }, label = "screen") { screen ->
                 when (screen) {
                     Screen.CONNECT -> Connect(vm, onPickFile)
-                    Screen.HOME -> Home(vm, ads, onScan, onPhoto)
+                    Screen.HOME -> Home(vm, ads, removeAds, onScan, onPhoto)
                     Screen.DEBTS -> DebtsScreen(vm)
                     Screen.REMINDERS -> RemindersScreen(vm)
                     Screen.REVIEW -> Review(vm, onScan)
                     Screen.COLUMNS -> Columns(vm)
                 }
             }
-            AnimatedVisibility(ui.busy != null, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 10.dp), enter = fadeIn() + slideInVertically(), exit = fadeOut()) {
+            AnimatedVisibility(ui.busy != null, Modifier.align(Alignment.TopCenter).insideEdges().padding(top = 10.dp), enter = fadeIn() + slideInVertically(), exit = fadeOut()) {
                 Surface(shape = CircleShape, color = MaterialTheme.colorScheme.inverseSurface, shadowElevation = 6.dp) {
                     Row(Modifier.padding(horizontal = 18.dp, vertical = 11.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.inversePrimary)
@@ -78,10 +80,20 @@ fun TallyApp(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -> Un
                     }
                 }
             }
-            SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().imePadding().padding(bottom = if (ui.screen == Screen.CONNECT || ui.screen == Screen.COLUMNS) 8.dp else 92.dp))
+            // While typing, a message at the bottom would sit on top of the field.
+            if (WindowInsets.isImeVisible) SnackbarHost(snack, Modifier.align(Alignment.TopCenter).insideEdges())
+            else SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).insideEdges().padding(bottom = if (ui.screen == Screen.CONNECT || ui.screen == Screen.COLUMNS) 8.dp else 92.dp))
         }
     }
 }
+
+/**
+ * Keeps clear of the status bar, navigation bar and camera cutout. Full-screen ads and the scanner hide the bars,
+ * and some phones still report them as hidden afterwards, so this counts them whether or not they're showing.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun Modifier.insideEdges() = windowInsetsPadding(WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout))
 
 private const val PRIVACY_POLICY = "https://smartspherical.github.io/Tally-Privacy-Policy/"
 
@@ -91,7 +103,7 @@ private const val PRIVACY_POLICY = "https://smartspherical.github.io/Tally-Priva
 @Composable
 private fun Connect(vm: TallyViewModel, onPickFile: () -> Unit) {
     var linkOpen by rememberSaveable { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).systemBarsPadding().padding(horizontal = 24.dp)) {
+    Column(Modifier.fillMaxSize().insideEdges().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
         if (vm.ui.schema != null) BackButton { vm.go(Screen.HOME) } else Spacer(Modifier.height(72.dp))
         Spacer(Modifier.height(24.dp))
         Text("Where do your receipts go?", style = MaterialTheme.typography.headlineLarge)
@@ -101,6 +113,11 @@ private fun Connect(vm: TallyViewModel, onPickFile: () -> Unit) {
         Choice(painterResource(R.drawable.ic_sheet), "Choose a file", "Excel or CSV in Google Drive, OneDrive, Dropbox or on this phone", onPickFile)
         Spacer(Modifier.height(12.dp))
         Choice(painterResource(R.drawable.ic_link), "Paste a Google Sheets link", "For sheets made in Google Sheets") { linkOpen = true }
+        if (vm.ui.sheets.isNotEmpty()) {
+            Spacer(Modifier.height(28.dp))
+            Text("Opened before", Modifier.padding(start = 4.dp, bottom = 4.dp).semantics { heading() }, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            vm.ui.sheets.forEach { s -> key(s.stored) { SheetRow(vm, s) } }
+        }
         Spacer(Modifier.height(24.dp))
         Text("Receipts are read on your phone and never uploaded.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -127,26 +144,41 @@ private fun Choice(icon: Painter, title: String, detail: String, onClick: () -> 
     }
 }
 
+@Composable
+private fun SheetRow(vm: TallyViewModel, s: Recent) {
+    val open = s.stored == vm.current
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(MaterialTheme.shapes.small).clickable(vm.ui.busy == null, onClickLabel = "Open") { vm.openRecent(s) }.padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(vertical = 10.dp)) {
+            Text(s.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${s.place}  ·  ${if (open) "Open now" else niceDate(s.opened.toString())}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (!open) IconButton({ vm.forget(s) }, enabled = vm.ui.busy == null) { Icon(Icons.Default.Close, "Remove ${s.title} from this list", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+}
+
 // ----- Home -----
 
 @Composable
-private fun Home(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -> Unit) {
+private fun Home(vm: TallyViewModel, ads: Ads, removeAds: RemoveAds, onScan: () -> Unit, onPhoto: () -> Unit) {
     val ui = vm.ui; val ready = ui.schema != null && ui.busy == null
     var all by rememberSaveable(ui.title, ui.tab) { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+    var adding by remember { mutableStateOf(false) }
+    if (adding) AddColumns(vm, ui.schema?.missingForDebts.orEmpty(), { adding = false }) { vm.addColumns({ it.missingForDebts }) }
+    Column(Modifier.fillMaxSize().insideEdges()) {
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(20.dp, 20.dp, 20.dp, 20.dp)) {
             item {
                 Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
                     Column(Modifier.fillMaxWidth().padding(start = 22.dp, end = 10.dp, top = 12.dp, bottom = 20.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(ui.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            SheetMenu(vm, ads)
+                            Box(Modifier.weight(1f)) { SheetPicker(vm) }
+                            SheetMenu(vm, ads, removeAds)
                         }
                         TabPicker(vm)
                         if (ui.schema != null) Text("Next receipt goes in row ${ui.nextRow + 1}", style = MaterialTheme.typography.bodyMedium)
-                        if (ui.schema?.has(Role.PAYER) == true) {
+                        if (ui.schema?.has(Role.AMOUNT) == true) {
                             Spacer(Modifier.height(14.dp))
-                            Surface(vm::openDebts, enabled = ready, shape = CircleShape, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.1f), contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
+                            Surface({ if (ui.schema.missingForDebts.isEmpty()) vm.openDebts() else adding = true }, enabled = ready, shape = CircleShape, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.1f), contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
                                 Row(Modifier.padding(start = 14.dp, end = 18.dp, top = 11.dp, bottom = 11.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Icon(painterResource(R.drawable.ic_graph), null, Modifier.size(20.dp)); Spacer(Modifier.width(10.dp))
                                     Text("Who owes what", style = MaterialTheme.typography.labelLarge)
@@ -156,7 +188,7 @@ private fun Home(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -
                     }
                 }
                 Spacer(Modifier.height(28.dp))
-                if (ui.recent.isNotEmpty()) Text("Latest entries", Modifier.padding(start = 4.dp, bottom = 10.dp), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (ui.recent.isNotEmpty()) ListControls(vm)
                 else if (ui.loadError != null && ui.busy == null) Column(Modifier.padding(4.dp)) {
                     Text(ui.loadError, style = MaterialTheme.typography.bodyLarge)
                     Spacer(Modifier.height(16.dp))
@@ -167,17 +199,17 @@ private fun Home(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -
                 }
                 else if (ui.schema != null) Text("Nothing in this tab yet. Scan a receipt to add the first entry.", Modifier.padding(4.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            items(if (all) ui.recent else ui.recent.take(6), key = { it.row }) { e ->
+            items(if (all) ui.shown else ui.shown.take(6), key = { it.row }) { e ->
                 Row(Modifier.fillMaxWidth().animateItem().clickable(ready, onClickLabel = "Edit or delete") { vm.open(e) }.padding(horizontal = 4.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(e.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (e.subtitle.isNotEmpty()) Text(e.subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Text(e.amount, Modifier.padding(start = 16.dp), style = MaterialTheme.typography.titleMedium)
+                    Text(e.amount(ui.rates), Modifier.padding(start = 16.dp), style = MaterialTheme.typography.titleMedium)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
-            if (!all && ui.recent.size > 6) item(key = "older") { TextButton({ all = true }) { Text("Show older entries") } }
+            if (!all && ui.shown.size > 6) item(key = "older") { TextButton({ all = true }) { Text("Show all %,d entries".format(ui.shown.size)) } }
             // Well clear of the entries, which can be tapped, so nobody hits an ad by mistake.
             item(key = "ad") { BoxWithConstraints(Modifier.padding(top = 48.dp)) { BannerAd(ads, maxWidth.value.toInt()) } }
         }
@@ -186,6 +218,28 @@ private fun Home(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -
             SquareButton(painterResource(R.drawable.ic_photo), "Use a photo", ready, onPhoto)
             SquareButton(androidx.compose.ui.graphics.vector.rememberVectorPainter(Icons.Default.Edit), "Enter by hand", ready, vm::startBlank)
         }
+    }
+}
+
+/** The spreadsheet's name, which opens the others used before. */
+@Composable
+private fun SheetPicker(vm: TallyViewModel) {
+    var open by remember { mutableStateOf(false) }
+    Row(Modifier.heightIn(min = 48.dp).clip(MaterialTheme.shapes.small).clickable(vm.ui.busy == null, onClickLabel = "Switch spreadsheet") { open = true }, verticalAlignment = Alignment.CenterVertically) {
+        Text(vm.ui.title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(Icons.Default.ArrowDropDown, null)
+    }
+    DropdownMenu(open, { open = false }, shape = MaterialTheme.shapes.medium) {
+        vm.ui.sheets.forEach { s ->
+            DropdownMenuItem({
+                Column(Modifier.padding(vertical = 6.dp).widthIn(max = 240.dp)) {
+                    Text(s.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${s.place}  ·  ${s.tab}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }, { open = false; vm.openRecent(s) }, trailingIcon = { if (s.stored == vm.current) Icon(Icons.Default.Check, "Open now") })
+        }
+        HorizontalDivider()
+        DropdownMenuItem({ Text("Open another") }, { open = false; vm.go(Screen.CONNECT) })
     }
 }
 
@@ -204,16 +258,20 @@ private fun TabPicker(vm: TallyViewModel) {
 }
 
 @Composable
-private fun SheetMenu(vm: TallyViewModel, ads: Ads) {
+private fun SheetMenu(vm: TallyViewModel, ads: Ads, removeAds: RemoveAds) {
     val links = androidx.compose.ui.platform.LocalUriHandler.current
+    var rates by rememberSaveable { mutableStateOf(false) }
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton({ open = true }) { Icon(Icons.Default.MoreVert, "Spreadsheet options") }
+        if (rates) RatesSheet(vm) { rates = false }
         DropdownMenu(open, { open = false }, shape = MaterialTheme.shapes.medium) {
             DropdownMenuItem({ Text("Refresh") }, { open = false; vm.refresh() })
             DropdownMenuItem({ Text("Match columns") }, { open = false; vm.go(Screen.COLUMNS) }, enabled = vm.ui.schema != null)
+            if (vm.ui.rates != null) DropdownMenuItem({ Text("Exchange rates") }, { open = false; rates = true })
             DropdownMenuItem({ Text("Change spreadsheet") }, { open = false; vm.go(Screen.CONNECT) })
             HorizontalDivider()
+            if (!removeAds.owned) removeAds.price?.let { price -> DropdownMenuItem({ Text("Remove ads for $price") }, { open = false; removeAds.buy() }) }
             DropdownMenuItem({ Text("Privacy policy") }, { open = false; links.openUri(PRIVACY_POLICY) })
             if (ads.privacyChoices) DropdownMenuItem({ Text("Ad privacy choices") }, { open = false; ads.showPrivacyChoices() })
         }
@@ -229,8 +287,9 @@ private fun Review(vm: TallyViewModel, onScan: () -> Unit) {
     val entry = vm.ui.editing
     var dateOpen by remember { mutableStateOf(false) }
     var deleteOpen by remember { mutableStateOf(false) }
+    var adding by remember { mutableIntStateOf(0) }
     val problem = vm.problem()
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+    Column(Modifier.fillMaxSize().insideEdges().imePadding()) {
         Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BackButton { vm.go(Screen.HOME) }
             Spacer(Modifier.weight(1f))
@@ -255,14 +314,9 @@ private fun Review(vm: TallyViewModel, onScan: () -> Unit) {
             if (s.has(Role.PAYER)) {
                 Section("Paid by", if (s.maxPayers > 1 && f.payers.size < 2) "Tap more than one if the bill was shared" else null)
                 People(s.people, f.payers, s.maxPayers) { names -> vm.edit { it.copy(payers = names) } }
-                if (f.payers.size > 1 && s.has(Role.CO_AMOUNT)) {
-                    Spacer(Modifier.height(12.dp))
-                    f.payers.drop(1).forEach { n ->
-                        Field("$n paid", f.payerAmounts[n] ?: "", { v -> vm.edit { it.copy(payerAmounts = it.payerAmounts + (n to v)) } }, KeyboardType.Decimal, "Even share")
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    Text("${f.payers[0]} is credited with whatever is left.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                if (s.holdsAmounts(f.payers.size)) PayerShares(vm)
+                else if (f.payers.size in 2..MOST_PAYERS && f.payers.size <= s.maxPayers) TextButton({ adding = f.payers.size }, enabled = vm.ui.busy == null) { Text("Set how much each person paid") }
+                if (f.payers.isNotEmpty() && f.payers.size >= s.maxPayers && s.maxPayers < MOST_PAYERS) TextButton({ adding = s.maxPayers + 1 }, enabled = vm.ui.busy == null) { Text("Add another payer") }
             }
             if (s.has(Role.PARTICIPANT)) {
                 val each = parseMoney(f.total)?.takeIf { f.participants.isNotEmpty() }?.let { money(it / f.participants.size) }
@@ -285,8 +339,9 @@ private fun Review(vm: TallyViewModel, onScan: () -> Unit) {
             BigButton(problem ?: if (entry != null) "Save changes" else "Add to ${vm.ui.tab}", Modifier.fillMaxWidth(), enabled = problem == null && vm.ui.busy == null, onClick = vm::save)
         }
     }
+    if (adding > 0) AddColumns(vm, s.missingFor(adding), { adding = 0 }) { val n = adding; vm.addColumns({ it.missingFor(n) }) }
     if (deleteOpen && entry != null) AlertDialog({ deleteOpen = false }, title = { Text("Delete this entry?") },
-        text = { Text("${entry.title}${if (entry.amount.isEmpty()) "" else ", ${entry.amount}"}. This clears row ${entry.row} in ${vm.ui.tab}. Your other rows stay where they are.") },
+        text = { Text("${entry.title}${if (entry.amount.isEmpty()) "" else ", ${entry.amount(vm.ui.rates)}"}. This clears row ${entry.row} in ${vm.ui.tab}. Your other rows stay where they are.") },
         confirmButton = { TextButton({ deleteOpen = false; vm.delete() }) { Text("Delete", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton({ deleteOpen = false }) { Text("Cancel") } })
     if (dateOpen) {
@@ -296,6 +351,46 @@ private fun Review(vm: TallyViewModel, onScan: () -> Unit) {
         }) { Text("Set date") } }, dismissButton = { TextButton({ dateOpen = false }) { Text("Cancel") } }) { DatePicker(state) }
     }
 }
+
+/** Beyond this, a sheet with one column per payer gets unwieldy. */
+private const val MOST_PAYERS = 6
+
+/** What each payer covered, typed as money or as a percentage. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PayerShares(vm: TallyViewModel) {
+    val f = vm.ui.form; val shares = vm.shares()
+    Spacer(Modifier.height(14.dp))
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        listOf("Amount", "Percent").forEachIndexed { i, label ->
+            SegmentedButton(f.inPercent == (i == 1), { vm.sharesInPercent(i == 1) }, SegmentedButtonDefaults.itemShape(i, 2)) { Text(label) }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    val total = parseMoney(f.total)
+    f.payers.forEachIndexed { i, n ->
+        val amount = shares?.takeIf { it.problem == null }?.amounts?.get(i)
+        val typed = f.payerAmounts[n] ?: ""
+        // Left blank, the field shows what this person covers.
+        val note = when {
+            f.inPercent -> (if (typed.isBlank() && amount != null && total != null && total != 0.0) Share.plain(amount / total * 100) else "") + "%" + (amount?.let { "  =  ${money(it)}" } ?: "")
+            typed.isBlank() && amount != null -> money(amount)
+            else -> null
+        }
+        Field("$n paid", typed, { v -> vm.edit { it.copy(payerAmounts = it.payerAmounts + (n to v)) } }, KeyboardType.Decimal,
+            trailing = note?.let { t -> { Text(t, Modifier.padding(end = 16.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) } })
+        Spacer(Modifier.height(8.dp))
+    }
+    Text(shares?.problem ?: "Anyone left blank covers an even part of the rest.", Modifier.padding(horizontal = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium,
+        color = if (shares?.problem != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/** Asks before changing the layout of someone's sheet. */
+@Composable
+private fun AddColumns(vm: TallyViewModel, names: List<String>, onClose: () -> Unit, onAdd: () -> Unit) = AlertDialog(onClose,
+    title = { Text(if (names.size == 1) "Add a column to your sheet?" else "Add columns to your sheet?") },
+    text = { Text("Tally will add ${names.joinToString(" and ") { "\"$it\"" }} to ${vm.ui.tab}, after everything that's already there. Nothing else changes.\n\nAny formulas of your own won't include ${if (names.size == 1) "it" else "them"} until you update them.") },
+    confirmButton = { TextButton({ onAdd(); onClose() }) { Text("Add") } }, dismissButton = { TextButton(onClose) { Text("Not now") } })
 
 @Composable
 internal fun Section(title: String, hint: String?) {
@@ -337,7 +432,7 @@ private fun People(people: List<String>, chosen: List<String>, max: Int, everyon
 @Composable
 private fun Columns(vm: TallyViewModel) {
     val s = vm.ui.schema ?: return
-    LazyColumn(Modifier.fillMaxSize().systemBarsPadding(), contentPadding = PaddingValues(20.dp, 0.dp, 20.dp, 24.dp)) {
+    LazyColumn(Modifier.fillMaxSize().insideEdges(), contentPadding = PaddingValues(20.dp, 0.dp, 20.dp, 24.dp)) {
         item {
             Row(Modifier.offset(x = (-12).dp)) { BackButton { vm.go(Screen.HOME) } }
             Text("Match columns", style = MaterialTheme.typography.headlineLarge)

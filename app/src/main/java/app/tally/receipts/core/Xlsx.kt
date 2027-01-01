@@ -6,6 +6,7 @@ import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.StringReader
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -43,7 +44,17 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
 
     private fun part(name: String) = parts[name] ?: throw IllegalArgumentException("This doesn't look like an .xlsx file.")
 
-    fun grid(name: String): Grid {
+    /** The top of a tab, enough to tell what it's for. A small tab is read whole. */
+    fun preview(name: String): Grid {
+        val ref = sheets.first { it.name == name }
+        return if (parts[ref.path]!!.size < 200_000) grid(name) else Grid(name, readCells(ref, null, PREVIEW_ROWS).first)
+    }
+
+    private val grids = ConcurrentHashMap<String, Grid>()
+    /** Kept once read, since [parts] never change. */
+    fun grid(name: String): Grid = grids[name] ?: read(name).also { grids[name] = it }
+
+    private fun read(name: String): Grid {
         val ref = sheets.first { it.name == name }
         val rules = mutableListOf<Pair<List<Area>, String>>()
         val (rows, merges) = readCells(ref, rules)
@@ -59,17 +70,53 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         return Grid(name, rows, merges, validations)
     }
 
-    private fun readCells(ref: SheetRef, rules: MutableList<Pair<List<Area>, String>>?): Pair<List<List<Cell>>, List<Area>> {
+    /** [quick] is only turned off to check that both readers agree. */
+    internal fun readCells(name: String, quick: Boolean) = readCells(sheets.first { it.name == name }, null, quick = quick)
+
+    private fun readCells(ref: SheetRef, rules: MutableList<Pair<List<Area>, String>>?, limit: Int = Int.MAX_VALUE, quick: Boolean = true): Pair<List<List<Cell>>, List<Area>> {
+        val xml = parts[ref.path]!!
+        val span = if (quick) FastCells.rowsIn(xml) else null
+        if (span != null) try {
+            val rows = ArrayList<MutableList<Cell>>()
+            FastCells(xml, span.first, span.last + 1).read(limit) { r, c, t, s, f, v -> place(ref, rows, r, c, t, s, f, v) }
+            // Everything around the rows, such as merged cells and dropdowns, still goes through the full parser.
+            val merges = if (limit < Int.MAX_VALUE) emptyList() else parse(ref, xml.copyOfRange(0, span.first) + xml.copyOfRange(span.last + 1, xml.size), rules, limit).second
+            return rows to merges
+        } catch (e: NotSimple) { rules?.clear() }
+        return parse(ref, xml, rules, limit)
+    }
+
+    private fun place(ref: SheetRef, rows: MutableList<MutableList<Cell>>, row: Int, col: Int, type: String?, style: Int, formula: Boolean, v: String?) {
+        if (col >= 200 || (v == null && !formula)) return
+        if (row >= MAX_ROWS) {
+            // Ignoring these would make the next receipt overwrite one of them.
+            require(formula || v.isNullOrBlank()) { "\"${ref.name}\" has more than %,d rows, which is too many for Tally.".format(MAX_ROWS) }
+            return
+        }
+        while (rows.size <= row) rows += ArrayList<Cell>(12)
+        val r = rows[row]; while (r.size <= col) r += Cell.EMPTY
+        val n = if (type == null || type == "n") v?.toDoubleOrNull() else null
+        val isDate = n != null && style in dateStyles
+        val s = when {
+            type == "s" -> shared.getOrElse(v?.toIntOrNull() ?: -1) { "" }
+            isDate -> Dates.fromSerial(n!! + if (date1904) 1462 else 0).toString()
+            n != null && n % 1.0 == 0.0 && n < 1e15 -> n.toLong().toString()
+            else -> v ?: ""
+        }
+        r[col] = Cell(s, n, formula, isDate)
+    }
+
+    private fun parse(ref: SheetRef, xml: ByteArray, rules: MutableList<Pair<List<Area>, String>>?, limit: Int): Pair<List<List<Cell>>, List<Area>> {
         val rows = mutableListOf<MutableList<Cell>>(); val merges = mutableListOf<Area>()
-        SAXParserFactory.newInstance().newSAXParser().parse(ByteArrayInputStream(parts[ref.path]!!), object : Handler() {
+        val handler = object : Handler() {
             var row = -1; var col = -1; var type: String? = null; var style = 0; var formula = false
             var v: String? = null; var list = false; var sqref = ""; var f1 = ""
             override fun startElement(u: String?, l: String?, q: String, a: Attributes) {
                 text.setLength(0)
                 when (q.substringAfter(':')) {
-                    "row" -> { row = a.getValue("r")?.toInt()?.minus(1) ?: (row + 1); col = -1 }
+                    "row" -> { row = a.getValue("r")?.toInt()?.minus(1) ?: (row + 1); col = -1; if (row >= limit) throw Enough() }
                     "c" -> {
-                        col = a.getValue("r")?.let { columnIndex(it.takeWhile { ch -> ch.isLetter() }) } ?: (col + 1)
+                        col = a.getValue("r")?.let(::columnOf) ?: (col + 1)
                         type = a.getValue("t"); style = a.getValue("s")?.toInt() ?: 0; formula = false; v = null
                     }
                     "f" -> if (q == "f") formula = true
@@ -81,25 +128,14 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
                 when (q.substringAfter(':')) {
                     "v" -> v = text.toString()
                     "t" -> if (type == "inlineStr") v = (v ?: "") + text
-                    "c" -> if (row < 20_000 && col < 200 && (v != null || formula)) {
-                        while (rows.size <= row) rows += mutableListOf<Cell>()
-                        val r = rows[row]; while (r.size <= col) r += Cell()
-                        val n = if (type == null || type == "n") v?.toDoubleOrNull() else null
-                        val isDate = n != null && style in dateStyles
-                        val s = when {
-                            type == "s" -> shared.getOrElse(v?.toIntOrNull() ?: -1) { "" }
-                            isDate -> Dates.fromSerial(n!! + if (date1904) 1462 else 0).toString()
-                            n != null && n % 1.0 == 0.0 && n < 1e15 -> n.toLong().toString()
-                            else -> v ?: ""
-                        }
-                        r[col] = Cell(s, n, formula, isDate)
-                    }
+                    "c" -> place(ref, rows, row, col, type, style, formula, v)
                     "formula1" -> f1 = f1.ifEmpty { text.toString().trim() }
                     "sqref" -> sqref = text.toString()
                     "dataValidation" -> if (list && f1.isNotEmpty()) rules?.add(sqref.trim().split(' ').mapNotNull { parseArea(it)?.second } to f1)
                 }
             }
-        })
+        }
+        try { SAXParserFactory.newInstance().newSAXParser().parse(ByteArrayInputStream(xml), handler) } catch (e: Enough) { }
         return rows to merges
     }
 
@@ -109,8 +145,8 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         return columns.associateWith { c -> cells[c]?.let { Value.Raw(it) } ?: Value.Clear }
     }
 
-    /** Writes [values] (by column) into a row, returning the whole new file. [carry] copies formulas down from the row above. */
-    fun write(sheet: String, row: Int, values: Map<Int, Value>, carry: Boolean = true): ByteArray {
+    /** Writes [values] (by column) into a row, returning the whole new file. [carry] copies formulas down from the row above. New cells can look [like] another column's. */
+    fun write(sheet: String, row: Int, values: Map<Int, Value>, carry: Boolean = true, like: Int? = null): ByteArray {
         val ref = sheets.first { it.name == sheet }
         var xml = parts[ref.path]!!.decodeToString()
         require("<sheetData" in xml) { "This spreadsheet uses a format the app can't edit safely." }
@@ -126,7 +162,7 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
                 require(!Regex("<f\\b[^>]*\\sref=").containsMatchIn(old)) { "${columnLetters(col)}${row + 1} holds a formula that other cells rely on. Change it in the spreadsheet itself." }
                 dropCalcChain(edited)
             }
-            var style = attr(old ?: aboveCells[col] ?: "", "s")?.toInt()
+            var style = attr(old ?: aboveCells[col] ?: like?.let { cells[it] } ?: "", "s")?.toInt()
             if (value is Value.Date && (style == null || style !in dateStyles)) {
                 style = attr(aboveCells[col] ?: "", "s")?.toInt()?.takeIf { it in dateStyles } ?: dateStyles.minOrNull() ?: addDateStyle(edited)
             }
@@ -147,7 +183,7 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         }
         val body = cells.values.joinToString("")
         xml = if (target != null) {
-            val open = xml.substring(target.start, target.openEnd).removeSuffix("/>").removeSuffix(">") + ">"
+            val open = xml.substring(target.start, target.openEnd).removeSuffix("/>").removeSuffix(">").replace(Regex("\\sspans=\"[^\"]*\""), "") + ">"
             xml.substring(0, target.start) + open + body + "</row>" + xml.substring(target.end)
         } else {
             val at = insertionPoint(xml, row)
@@ -165,10 +201,19 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         while (true) {
             i = xml.indexOf("<row", i + 1); if (i < 0) return null
             val gt = xml.indexOf('>', i)
-            if (attr(xml.substring(i, gt), "r") != "${row + 1}") continue
+            if (rowNumber(xml, i, gt) != row + 1) continue
             if (xml[gt - 1] == '/') return RowSpan(i, gt + 1, gt + 1, gt + 1, gt + 1)
             val close = xml.indexOf("</row>", gt)
             return RowSpan(i, gt + 1, gt + 1, close, close + 6)
+        }
+    }
+
+    /** The r="…" of the row tag between [from] and [to], or 0. Called for every row, so it avoids a regex. */
+    private fun rowNumber(xml: String, from: Int, to: Int): Int {
+        var i = from
+        while (true) {
+            i = xml.indexOf("r=\"", i + 1); if (i < 0 || i >= to) return 0
+            if (xml[i - 1].isWhitespace()) return xml.substring(i + 3, xml.indexOf('"', i + 3)).toIntOrNull() ?: 0
         }
     }
 
@@ -176,7 +221,7 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         var i = xml.indexOf("<sheetData")
         while (true) {
             i = xml.indexOf("<row", i + 1); if (i < 0) return xml.indexOf("</sheetData>")
-            if ((attr(xml.substring(i, xml.indexOf('>', i)), "r")?.toInt() ?: 0) > row + 1) return i
+            if (rowNumber(xml, i, xml.indexOf('>', i)) > row + 1) return i
         }
     }
 
@@ -210,6 +255,18 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
 
     companion object {
         private const val MAX_BYTES = 80L * 1024 * 1024
+        const val MAX_ROWS = 50_000
+        /** Further down than columns are worked out from. */
+        private const val PREVIEW_ROWS = 320
+
+        /** Stops reading once there's enough for a preview. */
+        private class Enough : org.xml.sax.SAXException()
+
+        private fun columnOf(ref: String): Int {
+            var n = 0
+            for (ch in ref) { val u = ch.uppercaseChar(); if (u !in 'A'..'Z') break; n = n * 26 + (u - 'A' + 1) }
+            return n - 1
+        }
 
         fun open(bytes: ByteArray): Xlsx {
             val parts = LinkedHashMap<String, ByteArray>(); var size = 0L

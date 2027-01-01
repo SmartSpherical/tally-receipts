@@ -19,7 +19,23 @@ data class DebtHistory(val days: List<LocalDate>, val balances: Map<String, List
     val people = balances.keys.sortedWith(compareByDescending<String> { p -> abs(balances[p]!!.last()).let { if (it < SETTLED) 0.0 else it } }
         .thenByDescending { p -> balances[p]!!.maxOf { abs(it) } })
 
+    /** The same balances seen from [start] on. Everything before it still counts towards where the lines begin. */
+    fun since(start: LocalDate): DebtHistory {
+        val from = days.indexOfLast { it <= start }
+        if (from < 0 || from == days.lastIndex || (from == 0 && days[0] == start)) return this
+        return copy(days = listOf(start) + days.drop(from + 1), balances = balances.mapValues { it.value.drop(from) })
+    }
+
     companion object { const val SETTLED = 0.005 }
+}
+
+/** How far back the graph goes. */
+enum class Range(val label: String, val spoken: String, private val back: (LocalDate) -> LocalDate?) {
+    DAY("1D", "1 day", { it.minusDays(1) }), WEEK("1W", "1 week", { it.minusWeeks(1) }), MONTH("1M", "1 month", { it.minusMonths(1) }),
+    QUARTER("3M", "3 months", { it.minusMonths(3) }), HALF("6M", "6 months", { it.minusMonths(6) }), YTD("YTD", "Year to date", { it.withDayOfYear(1).minusDays(1) }),
+    YEAR("1Y", "1 year", { it.minusYears(1) }), FIVE("5Y", "5 years", { it.minusYears(5) }), ALL("All", "All time", { null });
+
+    fun of(h: DebtHistory, today: LocalDate) = back(today)?.let(h::since) ?: h
 }
 
 object Debts {
@@ -32,18 +48,20 @@ object Debts {
     private val onItsWay = rx("^(sent|pending)\\b")
     private val everyone = rx("^(all|everyone|everybody|whole group)$")
 
+    fun meansEveryone(name: String) = everyone.matches(name)
+
     /** [others] are the sheet's remaining tabs, searched for repayments and exchange rates. */
-    fun history(grid: Grid, schema: Schema, others: List<Grid>, today: LocalDate): DebtHistory {
+    fun history(grid: Grid, schema: Schema, others: List<Grid>, today: LocalDate, own: OwnRates? = null): DebtHistory {
         val notes = mutableListOf<String>()
-        val entries = (schema.headerRow + 1..grid.rows.lastIndex).filter { schema.isEntry(grid, it) }.map { schema.read(schema.cells(grid, it)) }
+        val entries = (schema.headerRow + 1..grid.rows.lastIndex).filter { schema.isEntry(grid, it) }.map { schema.debtPart(grid, it) }
         val spelling = linkedMapOf<String, String>()
-        fun person(name: String) = spelling.getOrPut(name.trim().lowercase()) { name.trim() }
+        val met = HashMap<String, String>() // the same few names come up thousands of times
+        fun person(name: String) = met.getOrPut(name) { spelling.getOrPut(name.trim().lowercase()) { name.trim() } }
         entries.forEach { d -> d.payers.forEach { person(it.name) }; d.participants.filterNot { everyone.matches(it) }.forEach { person(it) } }
         val group = spelling.values.toList()
 
-        val rates = others.firstNotNullOfOrNull { rates(it) }.orEmpty()
         fun code(d: Draft) = d.currency?.trim()?.uppercase()?.ifEmpty { null }
-        val base = rates.entries.firstOrNull { it.value == 1.0 }?.key ?: entries.mapNotNull(::code).groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+        val rates = Rates.find(others, entries.mapNotNull(::code), own); val base = rates.base
 
         val changes = mutableListOf<Triple<LocalDate, String, Double>>()
         // An undated entry happened around when the one above it did.
@@ -52,7 +70,7 @@ object Debts {
         for (d in entries) {
             d.date?.let { date = it }
             val currency = code(d) ?: base
-            val rate = if (currency == base) 1.0 else rates[currency]
+            val rate = rates.of(currency)
             if (rate == null) { unknown += currency!!; continue }
             val who = d.participants.flatMap { if (everyone.matches(it)) group else listOf(person(it)) }.distinct()
             val total = d.total ?: continue
@@ -62,7 +80,7 @@ object Debts {
             who.forEach { changes += Triple(date, it, total * rate / who.size) }
         }
         if (unsplit > 0) notes += if (unsplit == 1) "1 entry is left out because it doesn't say who paid or who it was for." else "$unsplit entries are left out because they don't say who paid or who they were for."
-        if (unknown.isNotEmpty()) notes += "Entries in ${unknown.joinToString()} are left out because the sheet has no exchange rate for them."
+        if (unknown.isNotEmpty()) notes += "Entries in ${unknown.joinToString()} are left out because there's no exchange rate for them. Set one under Exchange rates."
 
         val repayments = others.firstNotNullOfOrNull { g -> repayments(g, spelling.keys).ifEmpty { null } }.orEmpty()
         var paidOn = first
@@ -74,21 +92,20 @@ object Debts {
             changes += Triple(on, person(r.from), -r.amount); changes += Triple(on, person(r.to), r.amount)
         }
         if (undated) notes += "Repayments have no dates in the sheet, so they're all shown on today's date."
-        if (rates.size > 1 && entries.any { code(it).let { c -> c != null && c != base && c in rates } }) notes += "Other currencies are converted to $base with the sheet's own rates."
+        val converted = entries.mapNotNull(::code).distinct().filter { it != base && rates.of(it) != null }
+        if (converted.isNotEmpty()) notes += "Other currencies are converted to $base with " + when {
+            converted.all { it in rates.own } -> "the rates you set in Tally."
+            converted.none { it in rates.own } -> "the sheet's own rates."
+            else -> "the sheet's own rates, except ${converted.filter { it in rates.own }.joinToString()}, which you set in Tally."
+        }
 
         val byDay = changes.groupBy { it.first }
         val days = (byDay.keys + if (byDay.isEmpty()) emptySet() else setOf(maxOf(today, byDay.keys.max()))).sorted()
-        val balances = spelling.values.associateWith { p -> var sum = 0.0; days.map { day -> byDay[day]?.forEach { if (it.second == p) sum += it.third }; sum } }.filterValues { v -> v.any { abs(it) >= DebtHistory.SETTLED } }
+        val names = spelling.values.toList(); val at = names.withIndex().associate { it.value to it.index }
+        val sums = DoubleArray(names.size); val lines = names.map { ArrayList<Double>(days.size) }
+        for (day in days) { byDay[day]?.forEach { sums[at.getValue(it.second)] += it.third }; lines.forEachIndexed { i, l -> l += sums[i] } }
+        val balances: Map<String, List<Double>> = names.indices.associate { names[it] to lines[it] }.filterValues { v -> v.any { abs(it) >= DebtHistory.SETTLED } }
         return DebtHistory(days, balances, base, notes, waiting, unsplit > 0 || unknown.isNotEmpty())
-    }
-
-    /** A "Currency | Rate" table, where the sheet's own currency has a rate of 1. */
-    private fun rates(g: Grid): Map<String, Double>? {
-        for (r in 0 until minOf(15, g.rows.size)) for (c in g.rows[r].indices) {
-            if (!rx("^(currency|code)$").matches(g.cell(r, c).text.trim()) || !rx("\\brate\\b").containsMatchIn(g.cell(r, c + 1).text)) continue
-            return (r + 1..g.rows.lastIndex).mapNotNull { i -> g.cell(i, c + 1).number?.takeIf { it > 0 }?.let { n -> g.cell(i, c).text.trim().uppercase().ifEmpty { null }?.to(n) } }.toMap().ifEmpty { null }
-        }
-        return null
     }
 
     /** A table with sender, amount and receiver columns. Calculated ones are suggestions, not payments that happened. */

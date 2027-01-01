@@ -8,6 +8,20 @@ import java.io.File
 import java.time.LocalDate
 
 class CoreTest {
+    @Test fun recentSpreadsheets() {
+        val day = LocalDate.of(2027, 1, 1)
+        fun sheet(n: Int, tab: String = "Expenses") = Recent("google:$n", "Sheet $n", tab, day)
+        var list = emptyList<Recent>()
+        for (n in 1..Recents.MAX) list = Recents.opened(list, sheet(n))
+        assertEquals(Recents.MAX, list.size); assertEquals("google:${Recents.MAX}", list.first().stored)
+        // Opening one again moves it up and remembers its new tab, without a second copy.
+        list = Recents.opened(list, sheet(3, "Trips"))
+        assertEquals(Recents.MAX, list.size); assertEquals(sheet(3, "Trips"), list.first()); assertEquals(1, list.count { it.stored == "google:3" })
+        // A full list drops the oldest, but never the one with automatic reminders.
+        list = Recents.opened(list, sheet(99), keep = "google:1")
+        assertEquals(Recents.MAX, list.size); assertTrue(list.any { it.stored == "google:1" }); assertTrue(list.none { it.stored == "google:2" })
+    }
+
     private val today = LocalDate.of(2027, 1, 1)
     private fun receipt(vararg rows: String) = rows.flatMapIndexed { i, r ->
         val y = i * 40; val h = if (i == 0) 34 else 22
@@ -101,6 +115,147 @@ class CoreTest {
         val shared = Xlsx.open(workbook(head + row(2, "<f t=\"shared\" ref=\"C2:C3\" si=\"0\">1+1</f><v>2</v>")))
         assertThrows(IllegalArgumentException::class.java) { shared.write("S", 1, mapOf(2 to Value.Number(3.0)), carry = false) }
     }
+    @Test fun longSheets() {
+        fun t(r: String, v: String) = "<c r=\"$r\" t=\"inlineStr\"><is><t>$v</t></is></c>"
+        val header = "<row r=\"1\">${t("A1", "Date")}${t("B1", "Item")}${t("C1", "Amount")}</row>"
+        fun rows(n: Int) = header + (2..n).joinToString("") { "<row spans=\"1:3\" r=\"$it\"><c r=\"A$it\" s=\"1\"><v>46000</v></c>${t("B$it", "Shop$it")}<c r=\"C$it\"><v>$it</v></c></row>" }
+        val x = Xlsx.open(workbook(rows(30_000))); val name = x.sheetNames.first()
+        // The top alone is enough to recognise the columns.
+        assertTrue(x.preview(name).rows.size < 400)
+        val g = x.grid(name); val s = SchemaDetector.detect(g)!!
+        assertEquals(s.columns.map { it.role }, SchemaDetector.detect(x.preview(name))!!.columns.map { it.role })
+        // A new entry goes after the last row, however far down that is.
+        assertEquals(30_000, s.nextRow(g))
+        val after = Xlsx.open(x.write(name, 30_000, mapOf(1 to Value.Text("New"), 2 to Value.Number(5.0)))).grid(name)
+        assertEquals(30_001, after.rows.size); assertEquals("New", after.cell(30_000, 1).text); assertEquals(g.rows, after.rows.take(30_000))
+        // Too long to read whole is refused, never cut short.
+        val long = Xlsx.open(workbook(rows(Xlsx.MAX_ROWS + 1)))
+        assertThrows(IllegalArgumentException::class.java) { long.grid(long.sheetNames.first()) }
+    }
+
+    @Test fun payerShares() {
+        fun dollars(total: Double, vararg t: String?) = Share.split(total, t.toList(), false)
+        fun percent(total: Double, vararg t: String?) = Share.split(total, t.toList(), true)
+        assertEquals(listOf(10.0, 20.0), dollars(30.0, null, "20").amounts)
+        assertEquals(listOf(5.0, 20.0, 5.0), dollars(30.0, "", "20", "").amounts)
+        assertEquals(listOf(33.34, 33.33, 33.33), dollars(100.0, null, null, null).amounts)
+        assertEquals(listOf(7.5, 22.5), percent(30.0, "25", null).amounts)
+        assertEquals(listOf(3.34, 3.33, 3.33), percent(10.0, "33.33", "33.33%", "33,33").amounts)
+        for (bad in listOf(dollars(30.0, null, "31"), dollars(30.0, "10", "10"), dollars(30.0, null, "-5"), dollars(30.0, null, "x"), percent(30.0, "60", "50"), percent(30.0, "60", "30"))) assertNotNull(bad.problem)
+        // Switching units and back never moves a cent.
+        for (total in listOf(0.03, 19.99, 1234.56, 98765.43)) for (part in listOf(0.01, 7.77, 1000.1)) if (part <= total) {
+            val p = Share.convert(total, money(part), true); assertEquals("$part of $total", money(part), Share.convert(total, p, false)) }
+    }
+
+    /** Every layout gets the columns it lacks, then an entry with three payers is added, edited, deleted and undone. Nothing else may change. */
+    @Test fun anyLayoutCanGrow() {
+        fun t(r: String, v: String) = "<c r=\"$r\" t=\"inlineStr\"><is><t>$v</t></is></c>"
+        fun rows(vararg rows: String) = rows.mapIndexed { i, r -> "<row r=\"${i + 1}\" spans=\"1:9\">" + r.split('|').mapIndexed { c, v -> val at = columnLetters(c) + (i + 1)
+            when { v.isEmpty() -> ""; v.startsWith("=") -> "<c r=\"$at\"><f>${v.drop(1)}</f><v>1</v></c>"; v.startsWith("d") && v.drop(1).toIntOrNull() != null -> "<c r=\"$at\" s=\"1\"><v>${v.drop(1)}</v></c>"
+                v.toDoubleOrNull() != null -> "<c r=\"$at\"><v>$v</v></c>"; else -> t(at, v) } }.joinToString("") + "</row>" }.joinToString("")
+        val layouts = mapOf(
+            "no people" to rows("Date|Item|Amount", "d46000|Tea|5"),
+            "typed names" to rows("Date|Vendor|Cost|Who paid|Shared with", "d46000|Tea|5|Sam, Alex|Sam, Jo"),
+            "title above" to rows("Trip to Peru", "", "When|What|Price|Paid by|Split between|Notes", "d46000|Tea|5|Sam|Jo|hi"),
+            "second payer, no amount" to rows("Date|Item|Total|Paid by|Payer 2|Category|Split between", "d46000|Tea|5|Sam|Alex|Food|Jo"),
+            "second payer with amount" to rows("Date|Item|Total|Paid by|Payer 2|Paid 2|Split between", "d46000|Tea|5|Sam|Alex|2|Jo"),
+            "formulas and a side table" to rows("Date|Item|Total|Paid by|Split between|Each||Person|Owes", "d46000|Tea|5|Sam|Jo|=C2/2||Jo|=SUM(C:C)", "d46001|Cab|8|Alex|Jo|=C3/2||Sam|9"),
+            "empty below header" to rows("Date|Item|Total|Paid by|Split between"),
+        )
+        for ((name, xml) in layouts) for (csv in listOf(false, true)) {
+            val first = Xlsx.open(workbook(xml))
+            var bytes = if (csv) first.grid("S").rows.joinToString("\n") { r -> r.joinToString(";") { it.text } }.encodeToByteArray() else workbook(xml)
+            fun grid() = if (csv) Csv(bytes.decodeToString()).grid("S") else Xlsx.open(bytes).grid("S")
+            fun write(row: Int, v: Map<Int, Value>, like: Int? = null) { bytes = if (csv) Csv(bytes.decodeToString()).write(row, v).encodeToByteArray() else Xlsx.open(bytes).write("S", row, v, carry = false, like = like) }
+            fun raw(row: Int, c: Set<Int>) = if (csv) Csv(bytes.decodeToString()).raw(row, c) else Xlsx.open(bytes).raw("S", row, c)
+            val about = "$name csv=$csv"; val before = grid(); val s0 = SchemaDetector.detect(before)!!
+            fun same(g: Grid, except: Int = -1) = before.rows.forEachIndexed { r, row -> if (r != except) row.forEachIndexed { c, v -> assertEquals("$about ${columnLetters(c)}${r + 1}", v.text, g.cell(r, c).text); assertEquals(v.isFormula, g.cell(r, c).isFormula) } }
+            val old = s0.read(s0.cells(before, s0.headerRow + 1))
+            for (missing in listOf<(Schema) -> List<String>>({ it.missingForDebts }, { it.missingFor(3) })) {
+                val g = grid(); val s = SchemaDetector.detect(g)!!; val names = missing(s); val at = s.freeColumn(g)
+                if (names.isNotEmpty()) write(s.headerRow, names.mapIndexed { i, n -> at + i to Value.Text(n) }.toMap(), s.columns.last().index)
+                assertEquals(about, emptyList<String>(), missing(SchemaDetector.detect(grid())!!)); same(grid())
+            }
+            val g = grid(); val s = SchemaDetector.detect(g)!!; assertTrue(about, s.holdsAmounts(3)); assertEquals(about, s0.nextRow(before), s.nextRow(g))
+            if (before.rows.size > s0.headerRow + 1) assertEquals("$about keeps reading old entries", old.copy(extras = emptyMap()), s.read(s.cells(g, s.headerRow + 1)).copy(extras = emptyMap()))
+            val row = s.nextRow(g); val d = Draft(LocalDate.of(2026, 12, 31), "Pizza", 30.0, payers = listOf(Payer("Sam"), Payer("Alex", 7.5), Payer("Jo", 12.0)), participants = listOf("Sam", "Jo"))
+            write(row, s.toRow(d)); same(grid())
+            val added = grid(); val cells = s.cells(added, row); val back = s.read(cells)
+            assertEquals(about, d.copy(extras = emptyMap()), back.copy(extras = emptyMap()))
+            val h = Debts.history(added, s, emptyList(), today); if (before.rows.size == s0.headerRow + 1) { assertEquals(about, 4.5, h.now["Sam"]!!, 1e-9); assertEquals(about, -7.5, h.now["Alex"]!!, 1e-9); assertEquals(about, 3.0, h.now["Jo"]!!, 1e-9) }
+            write(row, s.changes(cells, back, back.copy(payers = listOf(Payer("Jo"), Payer("Sam", 9.0))))); assertEquals(about, listOf(Payer("Jo"), Payer("Sam", 9.0)), s.read(s.cells(grid(), row)).payers); same(grid())
+            val now = grid(); val clear = s.clearing(now, row); val kept = raw(row, clear.keys)
+            write(row, clear); assertFalse(about, s.isEntry(grid(), row)); same(grid())
+            write(row, kept); assertEquals(about, now.rows.map { r -> r.map { it.text }.dropLastWhile { it.isEmpty() } }, grid().rows.map { r -> r.map { it.text }.dropLastWhile { it.isEmpty() } })
+        }
+        // A dropdown allows one payer until there's room for more.
+        val x = workbook(rows("Date|Item|Total|Paid by|Split between", "d46000|Tea|5|Sam|Jo")).let { Xlsx.open(it) }
+        assertEquals(20, SchemaDetector.detect(x.grid("S"))!!.maxPayers)
+        val g = x.grid("S").copy(validations = listOf(Validation(listOf(Area(1, 3, 99, 3)), listOf("Sam", "Alex", "Jo")))); val s = SchemaDetector.detect(g)!!
+        assertEquals(1, s.maxPayers); assertEquals(listOf("Payer 2", "Paid 2"), s.missingFor(2))
+    }
+
+    @Test fun sortingAndFiltering() {
+        val g = Csv("""Date,Item,Amount,Currency,Category,Paid by,Split between
+2026-01-05,Tea,5.00,CAD,Food,Sam,"Sam, Jo"
+,Undated,7.00,CAD,,Jo,Everyone
+2026-03-01,cab,20.00,USD,Travel,"Jo, Alex",Alex
+2025-12-31,Apples,,CAD,food,sam,Jo
+2026-01-05,Zoo,20.00,CAD,Fun,Alex,"Sam, Alex"
+""").grid("S"); val s = SchemaDetector.detect(g)!!; val all = Entry.all(g, s)
+        fun Sort.rows() = of(all).map { it.row }
+        fun Filter.rows() = of(all).map { it.row }
+        assertEquals(listOf(6, 5, 4, 3, 2), Sort.ADDED.rows()); assertEquals(listOf(4, 6, 2, 5, 3), Sort.NEWEST.rows()); assertEquals(listOf(5, 6, 2, 4, 3), Sort.OLDEST.rows())
+        assertEquals(listOf(6, 4, 3, 2, 5), Sort.HIGHEST.rows()); assertEquals(listOf(2, 3, 6, 4, 5), Sort.LOWEST.rows()); assertEquals(listOf(5, 4, 2, 3, 6), Sort.NAME.rows())
+        assertEquals(listOf(6, 4, 3, 5, 2).toSet(), Sort.PAYER.rows().toSet()); assertEquals(listOf(6, 5, 4, 3, 2), Filter().rows())
+        assertEquals(listOf(5, 2), Filter(payers = setOf("Sam")).rows()); assertEquals(listOf(4, 3), Filter(payers = setOf("Jo")).rows()); assertEquals(listOf(6, 3, 2), Filter(people = setOf("Sam")).rows())
+        assertEquals(listOf(6, 2), Filter(from = LocalDate.of(2026, 1, 5), to = LocalDate.of(2026, 1, 5)).rows()); assertEquals(listOf(5, 2), Filter(categories = setOf("Food")).rows())
+        assertEquals(listOf(6, 4), Filter(least = "20").rows()); assertEquals(listOf(3, 2), Filter(most = "19.99").rows()); assertEquals(listOf(4), Filter(least = "20", currencies = setOf("USD")).rows())
+        assertEquals(listOf(4), Filter(text = " CAB ").rows()); assertEquals(3, Filter(text = "a", least = "1", payers = setOf("Jo")).count); assertEquals(0, Filter(least = "-").count)
+        val c = Choices(all); assertEquals(setOf("sam", "jo", "alex"), c.payers.map { it.lowercase() }.toSet()); assertEquals(3, c.categories.size); assertEquals(listOf("CAD", "USD"), c.currencies); assertFalse("Everyone" in c.people)
+    }
+
+    @Test fun exchangeRates() {
+        val g = Csv("Date,Item,Amount,Currency,Paid by,Split between\n2026-01-01,A,20,CAD,Sam,Jo\n2026-01-02,B,16,usd,Sam,Jo\n2026-01-03,C,10,EUR,Sam,Jo\n2026-01-04,D,5,,Sam,Jo\n2026-01-05,E,1,CAD,Sam,Jo\n").grid("S")
+        val s = SchemaDetector.detect(g)!!; val all = Entry.all(g, s); val used = all.mapNotNull { it.currency }
+        val table = Csv("Currency,Rate\nCAD,1\nUSD,1.5\n").grid("Rates")
+        fun owes(others: List<Grid>, own: OwnRates?) = Debts.history(g, s, others, today, own).let { it.now["Jo"]!! to it.notes.joinToString(" ") }
+        assertEquals(26.0, owes(emptyList(), null).first, 1e-9); assertEquals(50.0, owes(listOf(table), null).first, 1e-9) // the sheet has no euro rate
+        val own = OwnRates("CAD", mapOf("EUR" to 1.6, "USD" to 1.25))
+        owes(listOf(table), own).let { (d, n) -> assertEquals(62.0, d, 1e-9); assertTrue(n, "the rates you set in Tally" in n && "left out" !in n) }
+        assertEquals(62.0, owes(emptyList(), own).first, 1e-9); owes(listOf(table), own.copy(rates = mapOf("EUR" to 1.6))).let { (d, n) -> assertEquals(66.0, d, 1e-9); assertTrue(n, "except EUR" in n) }
+        // Rates set against another main currency would be wrong here, so they're ignored.
+        assertEquals(50.0, owes(listOf(table), OwnRates("USD", mapOf("EUR" to 1.1))).first, 1e-9)
+        val r = Rates.find(listOf(table), used, null); assertEquals(listOf("B", "A", "D", "E", "C"), Sort.HIGHEST.of(all, r).map { it.title }); assertEquals(listOf("E", "D", "A", "B", "C"), Sort.LOWEST.of(all, r).map { it.title })
+        assertEquals(listOf("B"), Filter(least = "21").of(all, r).map { it.title }); assertEquals(listOf("B"), Filter(most = "16", currencies = setOf("USD")).of(all, r).map { it.title })
+        assertEquals(1.3725, Rates.parse("1.3725")!!, 0.0); assertEquals(0.0091, Rates.parse("0,0091")!!, 0.0); for (bad in listOf("", "0", "-1", "x", "1,2.3")) assertNull(Rates.parse(bad)); assertEquals("0.0091", Rates.plain(0.0091)); assertEquals("1.3725", Rates.plain(1.3725))
+    }
+
+    @Test fun graphRanges() {
+        val days = listOf("2020-05-01", "2025-12-31", "2026-06-01", "2026-09-20", "2026-09-30").map(LocalDate::parse)
+        val now = days.last(); val h = DebtHistory(days, mapOf("Sam" to listOf(1.0, 2.0, 3.0, 4.0, 5.0)), "CAD", emptyList())
+        fun seen(r: Range) = r.of(h, now).let { it.days.first().toString() to it.balances["Sam"] }
+        assertEquals("2026-09-29" to listOf(4.0, 5.0), seen(Range.DAY)); assertEquals("2026-09-23" to listOf(4.0, 5.0), seen(Range.WEEK))
+        assertEquals("2026-08-30" to listOf(3.0, 4.0, 5.0), seen(Range.MONTH)); assertEquals("2025-12-31" to listOf(2.0, 3.0, 4.0, 5.0), seen(Range.YTD))
+        assertEquals("2021-09-30" to listOf(1.0, 2.0, 3.0, 4.0, 5.0), seen(Range.FIVE)); assertEquals(h, Range.ALL.of(h, now))
+        for (r in Range.entries) r.of(h, now).let { v -> assertEquals(v.days.size, v.balances["Sam"]!!.size); assertEquals(v.days, v.days.distinct().sorted()); assertEquals(h.now, v.now) }
+        // A group newer than the range, or with a single day, is shown whole.
+        val fresh = DebtHistory(listOf(now), mapOf("Sam" to listOf(5.0)), null, emptyList()); for (r in Range.entries) assertEquals(fresh, r.of(fresh, now))
+    }
+
+    @Test fun bothReadersAgree() {
+        fun same(rows: String, wrap: (String) -> String = { it }) { val x = Xlsx.open(workbook(wrap(rows))); assertEquals(rows, x.readCells("S", false).first, x.readCells("S", true).first) }
+        same("")
+        same("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t xml:space=\"preserve\"> Tom &amp; J&#233;r&#xF4;me \ud83c\udf55 </t></is></c><c r=\"C1\" s=\"1\"><v>46000.5</v></c></row>")
+        same("<row><c><v>1</v></c><c/><c t='b'><v>1</v></c></row>\n  <row r='5' spans='1:3' ><c r='B5'>\n<f>A1&gt;2</f><v/></c></row><row r=\"7\"/>")
+        same("<row r=\"2\"><c r=\"AA2\" t=\"str\"><f t=\"shared\" si=\"0\"/><v>a\r\nb</v></c><c r=\"AB2\" t=\"e\"><v>#N/A</v></c><c r=\"AC2\"><v>1.5E-3</v></c></row>")
+        // Rarer forms, left to the full parser.
+        same("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><r><t>Rich</t></r><r><t> text</t></r></is></c></row>")
+        same("<row r=\"1\"><!-- note --><c r=\"A1\" t=\"str\"><v><![CDATA[a<b]]></v></c></row>")
+        for (f in System.getenv("XLSX_SAMPLES")?.split("|")?.map(::File).orEmpty()) Xlsx.open(f.readBytes()).let { x ->
+            x.sheetNames.forEach { n -> assertEquals("${f.name} $n", x.readCells(n, false), x.readCells(n, true).let { it.first to x.grid(n).merges }.let { it.first to x.readCells(n, true).second }) } }
+    }
+
     @Test fun formulasShiftOneRow() {
         assertEquals("SUM(A\$2:B6)*\$C6+LOG10(D6)&\"A5\"+Sheet1!E6", Xlsx.shiftDown("SUM(A\$2:B5)*\$C5+LOG10(D5)&\"A5\"+Sheet1!E5"))
     }

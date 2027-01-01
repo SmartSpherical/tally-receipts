@@ -10,6 +10,8 @@ data class Cell(
     val isDate: Boolean = false,
 ) {
     val isBlank get() = text.isBlank()
+
+    companion object { val EMPTY = Cell() }
 }
 
 /** Zero-based, inclusive. */
@@ -25,8 +27,8 @@ data class Grid(
     val merges: List<Area> = emptyList(),
     val validations: List<Validation> = emptyList(),
 ) {
-    val width get() = rows.maxOfOrNull { it.size } ?: 0
-    fun cell(r: Int, c: Int) = rows.getOrNull(r)?.getOrNull(c) ?: Cell()
+    val width by lazy { rows.maxOfOrNull { it.size } ?: 0 }
+    fun cell(r: Int, c: Int) = rows.getOrNull(r)?.getOrNull(c) ?: Cell.EMPTY
 }
 
 sealed interface Value {
