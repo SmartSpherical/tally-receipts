@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -6,13 +8,32 @@ android {
     namespace = "app.tally.receipts"
     compileSdk = 36
     defaultConfig {
-        applicationId = "app.tally.receipts"
+        applicationId = "com.smartspherical.tally"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
     }
-    buildTypes { release { isMinifyEnabled = false } }
+    // The upload key lives outside this public repo, in ../tally-receipts-keys or wherever
+    // TALLY_KEYSTORE_PROPERTIES points. Without it, release bundles are left unsigned.
+    val keys = Properties().apply {
+        val f = file(System.getenv("TALLY_KEYSTORE_PROPERTIES") ?: "${rootDir.parentFile}/tally-receipts-keys/keystore.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+    }
+    signingConfigs {
+        if (keys.isNotEmpty()) create("upload") {
+            storeFile = file(keys.getProperty("storeFile"))
+            storePassword = keys.getProperty("storePassword")
+            keyAlias = keys.getProperty("keyAlias")
+            keyPassword = keys.getProperty("keyPassword")
+        }
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("upload")
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

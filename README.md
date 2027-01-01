@@ -31,13 +31,13 @@ Google requires each app build to be registered before it can edit Sheets. It's 
 
 1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the **Google Sheets API**.
 2. Set up the **OAuth consent screen** as External, leave it in Testing, and add the Google accounts that will use the app as test users.
-3. Under **Credentials**, create an **OAuth client ID** of type **Android** with package name `app.tally.receipts` and the SHA-1 printed by:
+3. Under **Credentials**, create an **OAuth client ID** of type **Android** with package name `com.smartspherical.tally` and the SHA-1 printed by:
 
    ```bash
    ./gradlew :app:signingReport
    ```
 
-Nothing needs to be added to the code. An app signed with a different key needs its own client ID.
+Nothing needs to be added to the code. An app signed with a different key needs its own client ID. Copies installed from Google Play are signed by Google, so they need one too, using the SHA-1 under *App signing* in the Play Console.
 
 ## Limits
 
