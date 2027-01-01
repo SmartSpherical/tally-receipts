@@ -1,0 +1,16 @@
+.gradle/
+build/
+local.properties
+*.jks
+
+# Never commit anyone's data
+*.xlsx
+*.xls
+*.csv
+*.pdf
+DebtReminders.gs
+.claude/
+.DS_Store
+*.apk
+client_secret*.json
+google-services.json

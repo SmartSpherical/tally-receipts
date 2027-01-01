@@ -1,0 +1,264 @@
+package app.tally.receipts.core
+
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.helpers.DefaultHandler
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.StringReader
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import javax.xml.parsers.SAXParserFactory
+
+/**
+ * A small .xlsx editor. It changes only the cells it is asked to and copies every other byte of the
+ * workbook (charts, styles, formulas, images) through untouched.
+ */
+class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArray>) {
+    private class SheetRef(val name: String, val path: String, val hidden: Boolean)
+
+    private val sheets: List<SheetRef>
+    private val shared: List<String>
+    private val dateStyles: Set<Int>
+    private val date1904: Boolean
+    val sheetNames get() = sheets.filter { !it.hidden }.map { it.name }
+
+    init {
+        val rels = mutableMapOf<String, String>()
+        sax(part("xl/_rels/workbook.xml.rels")) { n, a -> if (n == "Relationship") rels[a("Id")!!] = a("Target")!! }
+        val list = mutableListOf<SheetRef>(); var d1904 = false
+        sax(part("xl/workbook.xml")) { n, a ->
+            if (n == "sheet") rels[a("r:id")]?.let { t ->
+                val path = if (t.startsWith("/")) t.drop(1) else "xl/$t"
+                if (path in parts) list += SheetRef(a("name")!!, path, a("state") in setOf("hidden", "veryHidden"))
+            }
+            if (n == "workbookPr") d1904 = a("date1904") in setOf("1", "true")
+        }
+        sheets = list; date1904 = d1904
+        shared = parts["xl/sharedStrings.xml"]?.let { readShared(it) } ?: emptyList()
+        dateStyles = parts["xl/styles.xml"]?.let { readDateStyles(it) } ?: emptySet()
+        require(sheets.isNotEmpty()) { "This doesn't look like a spreadsheet." }
+    }
+
+    private fun part(name: String) = parts[name] ?: throw IllegalArgumentException("This doesn't look like an .xlsx file.")
+
+    fun grid(name: String): Grid {
+        val ref = sheets.first { it.name == name }
+        val rules = mutableListOf<Pair<List<Area>, String>>()
+        val (rows, merges) = readCells(ref, rules)
+        val cache = mutableMapOf(name to rows)
+        val validations = rules.mapNotNull { (areas, f) ->
+            val options = if (f.startsWith("\"")) f.trim('"').split(',').map { it.trim() }
+            else parseArea(f)?.let { (sheet, area) ->
+                val src = cache.getOrPut(sheet ?: name) { sheets.firstOrNull { it.name == sheet }?.let { readCells(it, null).first } ?: emptyList() }
+                (area.row0..minOf(area.row1, src.lastIndex)).flatMap { r -> (area.col0..area.col1).map { src[r].getOrNull(it)?.text?.trim() ?: "" } }
+            } ?: emptyList()
+            options.filter { it.isNotEmpty() }.distinct().takeIf { it.isNotEmpty() }?.let { Validation(areas, it) }
+        }
+        return Grid(name, rows, merges, validations)
+    }
+
+    private fun readCells(ref: SheetRef, rules: MutableList<Pair<List<Area>, String>>?): Pair<List<List<Cell>>, List<Area>> {
+        val rows = mutableListOf<MutableList<Cell>>(); val merges = mutableListOf<Area>()
+        SAXParserFactory.newInstance().newSAXParser().parse(ByteArrayInputStream(parts[ref.path]!!), object : Handler() {
+            var row = -1; var col = -1; var type: String? = null; var style = 0; var formula = false
+            var v: String? = null; var list = false; var sqref = ""; var f1 = ""
+            override fun startElement(u: String?, l: String?, q: String, a: Attributes) {
+                text.setLength(0)
+                when (q.substringAfter(':')) {
+                    "row" -> { row = a.getValue("r")?.toInt()?.minus(1) ?: (row + 1); col = -1 }
+                    "c" -> {
+                        col = a.getValue("r")?.let { columnIndex(it.takeWhile { ch -> ch.isLetter() }) } ?: (col + 1)
+                        type = a.getValue("t"); style = a.getValue("s")?.toInt() ?: 0; formula = false; v = null
+                    }
+                    "f" -> if (q == "f") formula = true
+                    "mergeCell" -> a.getValue("ref")?.let { parseArea(it) }?.let { merges += it.second }
+                    "dataValidation" -> { list = a.getValue("type") == "list"; sqref = a.getValue("sqref") ?: ""; f1 = "" }
+                }
+            }
+            override fun endElement(u: String?, l: String?, q: String) {
+                when (q.substringAfter(':')) {
+                    "v" -> v = text.toString()
+                    "t" -> if (type == "inlineStr") v = (v ?: "") + text
+                    "c" -> if (row < 20_000 && col < 200 && (v != null || formula)) {
+                        while (rows.size <= row) rows += mutableListOf<Cell>()
+                        val r = rows[row]; while (r.size <= col) r += Cell()
+                        val n = if (type == null || type == "n") v?.toDoubleOrNull() else null
+                        val isDate = n != null && style in dateStyles
+                        val s = when {
+                            type == "s" -> shared.getOrElse(v?.toIntOrNull() ?: -1) { "" }
+                            isDate -> Dates.fromSerial(n!! + if (date1904) 1462 else 0).toString()
+                            n != null && n % 1.0 == 0.0 && n < 1e15 -> n.toLong().toString()
+                            else -> v ?: ""
+                        }
+                        r[col] = Cell(s, n, formula, isDate)
+                    }
+                    "formula1" -> f1 = f1.ifEmpty { text.toString().trim() }
+                    "sqref" -> sqref = text.toString()
+                    "dataValidation" -> if (list && f1.isNotEmpty()) rules?.add(sqref.trim().split(' ').mapNotNull { parseArea(it)?.second } to f1)
+                }
+            }
+        })
+        return rows to merges
+    }
+
+    /** Writes [values] (by column) into a row, returning the whole new file. */
+    fun write(sheet: String, row: Int, values: Map<Int, Value>): ByteArray {
+        val ref = sheets.first { it.name == sheet }
+        var xml = parts[ref.path]!!.decodeToString()
+        require("<sheetData" in xml) { "This spreadsheet uses a format the app can't edit safely." }
+        xml = xml.replaceFirst(Regex("<sheetData\\s*/>"), "<sheetData></sheetData>")
+        val target = findRow(xml, row); val above = findRow(xml, row - 1)
+        val cells = target?.let { parseRow(xml.substring(it.bodyStart, it.bodyEnd)) } ?: sortedMapOf()
+        val aboveCells = above?.let { parseRow(xml.substring(it.bodyStart, it.bodyEnd)) } ?: sortedMapOf()
+        val edited = parts.toMutableMap() as LinkedHashMap<String, ByteArray>
+
+        for ((col, value) in values) {
+            val old = cells[col]
+            var style = attr(old ?: aboveCells[col] ?: "", "s")?.toInt()
+            if (value is Value.Date && (style == null || style !in dateStyles)) {
+                style = attr(aboveCells[col] ?: "", "s")?.toInt()?.takeIf { it in dateStyles } ?: dateStyles.minOrNull() ?: addDateStyle(edited)
+            }
+            val head = "<c r=\"${columnLetters(col)}${row + 1}\"" + (style?.let { " s=\"$it\"" } ?: "")
+            cells[col] = when (value) {
+                is Value.Clear -> "$head/>"
+                is Value.Number -> "$head><v>${value.number.toBigDecimal().toPlainString()}</v></c>"
+                is Value.Date -> "$head><v>${Dates.toSerial(value.date) - if (date1904) 1462 else 0}</v></c>"
+                is Value.Text -> "$head t=\"inlineStr\"><is><t xml:space=\"preserve\">${escape(value.text)}</t></is></c>"
+            }
+        }
+        // Carry formulas down when the sheet doesn't already have them on the new row.
+        if (values.values.any { it !is Value.Clear }) aboveCells.forEach { (col, c) ->
+            val f = Regex("<f>([^<]*)</f>").find(c)?.groupValues?.get(1)
+            if (f != null && col !in values && cells[col]?.contains("<f") != true)
+                cells[col] = "<c r=\"${columnLetters(col)}${row + 1}\"${attr(c, "s")?.let { " s=\"$it\"" } ?: ""}><f>${shiftDown(f)}</f></c>"
+        }
+        val body = cells.values.joinToString("")
+        xml = if (target != null) {
+            val open = xml.substring(target.start, target.openEnd).removeSuffix("/>").removeSuffix(">") + ">"
+            xml.substring(0, target.start) + open + body + "</row>" + xml.substring(target.end)
+        } else {
+            val at = insertionPoint(xml, row)
+            xml.substring(0, at) + "<row r=\"${row + 1}\">$body</row>" + xml.substring(at)
+        }
+        edited[ref.path] = xml.encodeToByteArray()
+        edited["xl/workbook.xml"] = recalcOnOpen(part("xl/workbook.xml").decodeToString()).encodeToByteArray()
+        return zip(edited)
+    }
+
+    private class RowSpan(val start: Int, val openEnd: Int, val bodyStart: Int, val bodyEnd: Int, val end: Int)
+
+    private fun findRow(xml: String, row: Int): RowSpan? {
+        var i = xml.indexOf("<sheetData")
+        while (true) {
+            i = xml.indexOf("<row", i + 1); if (i < 0) return null
+            val gt = xml.indexOf('>', i)
+            if (attr(xml.substring(i, gt), "r") != "${row + 1}") continue
+            if (xml[gt - 1] == '/') return RowSpan(i, gt + 1, gt + 1, gt + 1, gt + 1)
+            val close = xml.indexOf("</row>", gt)
+            return RowSpan(i, gt + 1, gt + 1, close, close + 6)
+        }
+    }
+
+    private fun insertionPoint(xml: String, row: Int): Int {
+        var i = xml.indexOf("<sheetData")
+        while (true) {
+            i = xml.indexOf("<row", i + 1); if (i < 0) return xml.indexOf("</sheetData>")
+            if ((attr(xml.substring(i, xml.indexOf('>', i)), "r")?.toInt() ?: 0) > row + 1) return i
+        }
+    }
+
+    private fun parseRow(body: String) = sortedMapOf<Int, String>().also { out ->
+        Regex("<c\\b[^>]*?(?:/>|>.*?</c>)", RegexOption.DOT_MATCHES_ALL).findAll(body).forEach { m ->
+            attr(m.value, "r")?.let { out[columnIndex(it.takeWhile { ch -> ch.isLetter() })] = m.value }
+        }
+    }
+
+    private fun addDateStyle(edited: MutableMap<String, ByteArray>): Int? {
+        val xml = edited["xl/styles.xml"]?.decodeToString() ?: return null
+        val m = Regex("<cellXfs\\b[^>]*>(.*?)</cellXfs>", RegexOption.DOT_MATCHES_ALL).find(xml) ?: return null
+        val n = Regex("<xf\\b").findAll(m.groupValues[1]).count()
+        val block = "<cellXfs count=\"${n + 1}\">${m.groupValues[1]}<xf numFmtId=\"14\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs>"
+        edited["xl/styles.xml"] = xml.replaceRange(m.range, block).encodeToByteArray()
+        return n
+    }
+
+    private fun recalcOnOpen(xml: String): String {
+        val m = Regex("<calcPr\\b([^>]*?)/>").find(xml)
+            ?: return Regex("</definedNames>|</sheets>").findAll(xml).last().let { xml.substring(0, it.range.last + 1) + "<calcPr fullCalcOnLoad=\"1\"/>" + xml.substring(it.range.last + 1) }
+        return xml.replaceRange(m.range, "<calcPr${m.groupValues[1].replace(Regex("\\s*fullCalcOnLoad=\"[^\"]*\""), "")} fullCalcOnLoad=\"1\"/>")
+    }
+
+    companion object {
+        private const val MAX_BYTES = 80L * 1024 * 1024
+
+        fun open(bytes: ByteArray): Xlsx {
+            val parts = LinkedHashMap<String, ByteArray>(); var size = 0L
+            ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+                while (true) {
+                    val e = zip.nextEntry ?: break
+                    if (e.isDirectory) continue
+                    val out = ByteArrayOutputStream(); val buf = ByteArray(16384)
+                    while (true) { val n = zip.read(buf); if (n < 0) break; size += n; require(size < MAX_BYTES) { "This spreadsheet is too large." }; out.write(buf, 0, n) }
+                    parts[e.name] = out.toByteArray()
+                }
+            }
+            return Xlsx(parts)
+        }
+
+        private fun zip(parts: Map<String, ByteArray>) = ByteArrayOutputStream().also { out ->
+            ZipOutputStream(out).use { z -> parts.forEach { (n, b) -> z.putNextEntry(ZipEntry(n)); z.write(b); z.closeEntry() } }
+        }.toByteArray()
+
+        internal fun attr(tag: String, name: String) = Regex("\\s$name=\"([^\"]*)\"").find(tag.substringBefore('>'))?.groupValues?.get(1)
+
+        /** Moves relative row references down one, leaving $-locked rows, text and function names alone. */
+        internal fun shiftDown(f: String) = Regex("\"[^\"]*\"|'[^']*'|(?<![A-Za-z0-9_.$])(\\$?[A-Z]{1,3})(\\d+)(?![A-Za-z0-9_(.])").replace(f) { m ->
+            if (m.groupValues[2].isEmpty()) m.value else m.groupValues[1] + (m.groupValues[2].toInt() + 1)
+        }
+
+        private fun escape(s: String) = s.filter { it >= ' ' || it == '\n' }.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+        private abstract class Handler : DefaultHandler() {
+            val text = StringBuilder()
+            override fun characters(ch: CharArray, s: Int, n: Int) { text.append(ch, s, n) }
+            override fun resolveEntity(p: String?, s: String?) = InputSource(StringReader(""))
+        }
+
+        private fun sax(bytes: ByteArray, onStart: (String, (String) -> String?) -> Unit) =
+            SAXParserFactory.newInstance().newSAXParser().parse(ByteArrayInputStream(bytes), object : Handler() {
+                override fun startElement(u: String?, l: String?, q: String, a: Attributes) = onStart(q) { a.getValue(it) }
+            })
+
+        private fun readShared(bytes: ByteArray): List<String> {
+            val out = mutableListOf<String>()
+            SAXParserFactory.newInstance().newSAXParser().parse(ByteArrayInputStream(bytes), object : Handler() {
+                val item = StringBuilder(); var phonetic = false
+                override fun startElement(u: String?, l: String?, q: String, a: Attributes) { text.setLength(0); if (q == "si") item.setLength(0); if (q == "rPh") phonetic = true }
+                override fun endElement(u: String?, l: String?, q: String) { when (q) { "t" -> if (!phonetic) item.append(text); "rPh" -> phonetic = false; "si" -> out += item.toString() } }
+            })
+            return out
+        }
+
+        private fun readDateStyles(bytes: ByteArray): Set<Int> {
+            val formats = mutableMapOf<Int, String>(); val out = mutableSetOf<Int>(); var inXfs = false; var i = 0
+            SAXParserFactory.newInstance().newSAXParser().parse(ByteArrayInputStream(bytes), object : Handler() {
+                override fun startElement(u: String?, l: String?, q: String, a: Attributes) {
+                    when (q) {
+                        "numFmt" -> formats[a.getValue("numFmtId").toInt()] = a.getValue("formatCode")
+                        "cellXfs" -> inXfs = true
+                        "xf" -> if (inXfs) {
+                            val id = a.getValue("numFmtId")?.toInt() ?: 0
+                            val code = formats[id]?.replace(Regex("\"[^\"]*\"|\\[[^]]*]|\\\\."), "")?.lowercase()
+                            if (id in 14..17 || id == 22 || (code != null && 'y' in code || code != null && 'd' in code)) out += i
+                            i++
+                        }
+                    }
+                }
+                override fun endElement(u: String?, l: String?, q: String) { if (q == "cellXfs") inXfs = false }
+            })
+            return out
+        }
+    }
+}
