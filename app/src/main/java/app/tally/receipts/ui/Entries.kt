@@ -121,7 +121,7 @@ private fun Dates(vm: TallyViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun RatesSheet(vm: TallyViewModel, onClose: () -> Unit) {
-    val r = vm.ui.rates ?: return; val codes = remember(r, vm.ui.choices) { vm.ui.choices.currencies.filter { it != r.base } }
+    val r = vm.ui.rates ?: return; val codes = remember(r, vm.ui.choices) { vm.ui.choices.currencies.filter { !r.isBase(it) } }
     val typed = rememberSaveable(saver = mapSaver({ it.toMap() }, { m -> mutableStateMapOf<String, String>().apply { m.forEach { (k, v) -> put(k, v as String) } } })) { mutableStateMapOf<String, String>().apply { r.own.forEach { (k, v) -> put(k, Rates.plain(v)) } } }
     val wrong = typed.values.any { it.isNotBlank() && Rates.parse(it) == null }
     ModalBottomSheet(onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surface) {
@@ -129,7 +129,7 @@ internal fun RatesSheet(vm: TallyViewModel, onClose: () -> Unit) {
             Text("Exchange rates", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
             Text("Used for who owes what, and to sort and filter by price. They're kept in Tally, so your sheet doesn't change.", Modifier.padding(top = 8.dp, bottom = 16.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             codes.forEach { c ->
-                val own = typed[c] ?: ""; val sheet = r.sheet[c]
+                val own = typed[c] ?: ""; val sheet = r.sheetOf(c)
                 Field("1 $c in ${r.base}", own, { typed[c] = it }, KeyboardType.Decimal)
                 Text(when {
                     own.isNotBlank() && Rates.parse(own) == null -> "Enter a number above zero"

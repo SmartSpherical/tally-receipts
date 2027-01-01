@@ -80,6 +80,7 @@ class ReminderWorker(context: Context, params: WorkerParameters) : CoroutineWork
             if (debts.history.incomplete) status("Paused: some entries in the sheet can't be worked out.")
             else Mail.sendAll(applicationContext, ledger, stored, tab, debts, onlyDue = true)
         } catch (e: CancellationException) { throw e
+        } catch (e: NeedsPick) { status("Paused: open Tally and choose this Google Sheet again.")
         } catch (e: NeedsConsent) { status("Paused: Google needs you to sign in again. Turn automatic reminders off and on.")
         } catch (e: Exception) {
             if (runAttemptCount < 3) return Result.retry()

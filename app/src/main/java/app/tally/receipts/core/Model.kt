@@ -8,6 +8,8 @@ data class Cell(
     val number: Double? = null,
     val isFormula: Boolean = false,
     val isDate: Boolean = false,
+    /** From the cell's format, when that shows a currency the text leaves out. */
+    val currency: String? = null,
 ) {
     val isBlank get() = text.isBlank()
 
@@ -34,6 +36,8 @@ data class Grid(
 sealed interface Value {
     data class Text(val text: String) : Value
     data class Number(val number: Double) : Value
+    /** A tick box, or a plain TRUE or FALSE. */
+    data class Flag(val on: Boolean) : Value
     /** [styled] when the cell already shows dates its own way, so the sheet's format is kept. */
     data class Date(val date: LocalDate, val styled: Boolean = false) : Value
     /** A cell exactly as its source stored it, so a change can be undone without losing anything. */

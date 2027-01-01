@@ -10,7 +10,9 @@ An Android app that reads a receipt and adds it to your spreadsheet, whatever co
 - **Shared bills.** Pick several payers and set what each one covered, in money or as a percentage. Anyone left blank covers an even part of the rest.
 - **Missing a column?** If the sheet has nowhere to record something, Tally offers to add the columns after everything already there. It asks first, and you can undo it.
 - **Who owes what.** A line graph of everyone's balance, from the last day to all time, worked out from who paid and who each expense was split between. It also reads a repayments table (sender, amount, receiver) and a currency and rate table if the sheet has them on other tabs.
-- **Several currencies.** Uses your sheet's exchange rates, or ones you set in the app.
+- **Mark as paid.** Lists who should pay whom, and records a full or part payment in the sheet's own repayments table, or as an entry that cancels the debt if it has none.
+- **Several currencies.** Labels each entry with its currency and converts with your sheet's exchange rates, however they're laid out, or ones you set in the app.
+- **Copes with how people really write things.** Misspelled headings, headings in several languages, "Alex/Sam", "everyone but Jo", uneven shares, and a column for each person. When Tally can't be sure of an entry, it leaves it out and says so.
 - **Email reminders.** Sends people who owe $1 or more a note from your own Gmail, when you tap or automatically every day or week. Off until you turn it on, and only to addresses you've confirmed.
 - **Sort and filter.** Order entries by date, price, name or payer, and narrow them by date, price, people, category, currency or any text.
 - **Switch spreadsheets.** Tap the spreadsheet's name to go back to one you've opened before.
@@ -30,14 +32,16 @@ Needs Android 8 or later, JDK 17+ and the Android SDK (platform 36).
 | | How | Setup |
 |---|---|---|
 | `.xlsx` or `.csv` in Google Drive, OneDrive, Dropbox or on the phone | *Choose a file* | None |
-| A native Google Sheet | *Paste a Google Sheets link* | One-time, below |
+| A native Google Sheet | *Choose a Google Sheet* | One-time, below |
 
-### Google Sheets links
+### Google Sheets
+
+Tally asks only for `drive.file`, so it can open the sheets you choose in Google's file picker and nothing else in your Drive.
 
 Google requires each app build to be registered before it can edit Sheets. It's free:
 
-1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the **Google Sheets API**.
-2. Set up the **OAuth consent screen** as External, leave it in Testing, and add the Google accounts that will use the app as test users.
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the **Google Sheets API** and the **Google Picker API**.
+2. Set up the **OAuth consent screen** as External, leave it in Testing, and add the Google accounts that will use the app as test users. Under **Data access**, add the `drive.file` scope.
 3. Under **Credentials**, create an **OAuth client ID** of type **Android** with package name `com.smartspherical.tally` and the SHA-1 printed by:
 
    ```bash
@@ -54,6 +58,8 @@ Nothing needs to be added to the code. An app signed with a different key needs 
 - Receipts in Latin-script languages only. Items are not split out line by line.
 - Up to 50,000 rows and 200 columns per tab.
 - New columns aren't included in the sheet's own formulas until you update them.
+- A sheet needs a heading row. Exports that only list each person's net amount, without saying who paid, need a "Paid by" column.
+- Uneven shares are read from the sheet, but choosing different people for an entry splits it evenly.
 - `.xls`, password-protected files and Excel's row-expanding Tables are not supported.
 - The camera scanner needs Google Play services. Without it, use the photo button.
 

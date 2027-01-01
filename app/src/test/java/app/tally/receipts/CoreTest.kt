@@ -91,12 +91,12 @@ class CoreTest {
         assertEquals(mapOf(3 to Value.Text("Alex"), 4 to Value.Clear, 5 to Value.Clear), s.changes(cells, old, old.copy(payers = listOf(Payer("Alex")))))
         assertEquals("a table to the side is left alone", (0..6).toSet(), s.clearing(g, 1).keys)
     }
-    private fun workbook(rows: String): ByteArray = java.io.ByteArrayOutputStream().also { o -> java.util.zip.ZipOutputStream(o).use { z ->
+    private fun workbook(rows: String, styles: String = "<styleSheet><cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs></styleSheet>"): ByteArray = java.io.ByteArrayOutputStream().also { o -> java.util.zip.ZipOutputStream(o).use { z ->
         mapOf("[Content_Types].xml" to "<Types><Override PartName=\"/xl/calcChain.xml\" ContentType=\"c\"/></Types>",
             "xl/workbook.xml" to "<workbook><sheets><sheet name=\"S\" r:id=\"r1\"/></sheets></workbook>",
             "xl/_rels/workbook.xml.rels" to "<Relationships><Relationship Id=\"r1\" Target=\"worksheets/s.xml\"/><Relationship Id=\"r2\" Target=\"calcChain.xml\"/></Relationships>",
             "xl/calcChain.xml" to "<calcChain><c r=\"C2\"/></calcChain>",
-            "xl/styles.xml" to "<styleSheet><cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs></styleSheet>",
+            "xl/styles.xml" to styles,
             "xl/worksheets/s.xml" to "<worksheet><sheetData>$rows</sheetData></worksheet>",
         ).forEach { (n, b) -> z.putNextEntry(java.util.zip.ZipEntry(n)); z.write(b.toByteArray()); z.closeEntry() } } }.toByteArray()
     @Test fun excelEditDeleteAndUndo() {
@@ -231,6 +231,37 @@ class CoreTest {
         assertEquals(1.3725, Rates.parse("1.3725")!!, 0.0); assertEquals(0.0091, Rates.parse("0,0091")!!, 0.0); for (bad in listOf("", "0", "-1", "x", "1,2.3")) assertNull(Rates.parse(bad)); assertEquals("0.0091", Rates.plain(0.0091)); assertEquals("1.3725", Rates.plain(1.3725))
     }
 
+    /** Excel keeps the currency in a cell's format rather than its text, and tick boxes as 1 and 0. */
+    @Test fun excelCurrenciesAndTickBoxes() {
+        fun t(r: String, v: String) = "<c r=\"$r\" t=\"inlineStr\"><is><t>$v</t></is></c>"
+        fun n(r: String, v: String, style: Int) = "<c r=\"$r\" s=\"$style\"><v>$v</v></c>"
+        fun b(r: String, v: Int) = "<c r=\"$r\" t=\"b\"><v>$v</v></c>"
+        fun row(i: Int, item: String, amount: String, style: Int, who: String, a: Int, s: Int) = "<row r=\"$i\">${t("A$i", item)}${n("B$i", amount, style)}${t("C$i", who)}${b("D$i", a)}${b("E$i", s)}</row>"
+        val styles = "<styleSheet><numFmts><numFmt numFmtId=\"170\" formatCode=\"[\$€-407]#,##0.00\"/><numFmt numFmtId=\"171\" formatCode=\"&quot;CA\$&quot;#,##0.00\"/><numFmt numFmtId=\"172\" formatCode=\"[\$-409]d mmm yyyy\"/></numFmts><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"170\"/><xf numFmtId=\"171\"/><xf numFmtId=\"172\"/><xf numFmtId=\"44\"/></cellXfs></styleSheet>"
+        val bytes = workbook("<row r=\"1\">${listOf("Item", "Amount", "Paid by", "Alex", "Sam").mapIndexed { i, h -> t("${columnLetters(i)}1", h) }.joinToString("")}</row>" + row(2, "Hotel", "100", 2, "Alex", 1, 1) + row(3, "Train", "20", 1, "Sam", 1, 0), styles)
+        val x = Xlsx.open(bytes); val g = x.grid("S"); val s = SchemaDetector.detect(g)!!
+        assertEquals(listOf("CAD", "EUR"), listOf(1, 2).map { g.cell(it, 1).currency }); assertEquals("TRUE", g.cell(1, 3).text)
+        val h = Debts.history(g, s, emptyList(), today); assertTrue("euros aren't dollars: ${h.notes}", h.incomplete)
+        Debts.history(g, s, listOf(grid("Currency,Rate", "CAD,1", "EUR,1.5")), today).let { assertFalse(it.incomplete); assertEquals(-20.0, it.now["Alex"]!!, 1e-9) }
+        // A new entry ticks the boxes rather than typing in them.
+        val after = Xlsx.open(x.write("S", 3, s.toRow(Draft(null, "Tea", 6.0, payers = listOf(Payer("Sam")), participants = listOf("Sam"))), true, null)).grid("S")
+        assertEquals(listOf("FALSE", "TRUE"), listOf(after.cell(3, 3).text, after.cell(3, 4).text)); assertEquals(listOf("Sam"), s.read(s.cells(after, 3)).participants)
+    }
+
+    /** A misspelt heading once hid the rates, which left out every entry not in the most used currency. */
+    @Test fun findsRatesUnderAnyHeading() {
+        val g = grid("Date,Name,Amount,Currency,Amount (CAD),Description,Paid For", "2026-01-01,Alex,90,CAD,90,Hotel,\"Alex, Sam\"", "2026-01-02,Sam,10,USD,14,Lunch,\"Alex, Sam\"",
+            "2026-01-03,Sam,20,SOL,9,Taxi,Sam", "2026-01-03,Sam,20,SOL,9,Tea,Sam", "2026-01-03,Alex,20,SOL,9,Bus,\"Alex, Sam\"")
+        val s = SchemaDetector.detect(g)!!; val paid = grid("Payer (Sender),Amount,Payee (Receiver),Status", "Sam,42.5,Alex,Received")
+        for (heading in listOf("Currency", "Curency", "Money", "")) {
+            val rates = grid("$heading,Exchange rate", "CAD,1", "SOL,0.45", "USD,1.4")
+            Debts.history(g, s, listOf(grid("Name,Balance", "Alex,0"), paid, rates), today).let { h ->
+                assertEquals(heading, "CAD", h.currency); assertFalse(heading, h.incomplete); assertEquals(emptyList<Transfer>(), Reminders.unpaid(h))
+            }
+        }
+        assertTrue("other kinds of rate aren't exchange rates", Rates.find(listOf(grid("Tax,Rate", "HST,13", "GST,5")), listOf("SOL", "CAD"), null).sheet.isEmpty())
+    }
+
     @Test fun graphRanges() {
         val days = listOf("2020-05-01", "2025-12-31", "2026-06-01", "2026-09-20", "2026-09-30").map(LocalDate::parse)
         val now = days.last(); val h = DebtHistory(days, mapOf("Sam" to listOf(1.0, 2.0, 3.0, 4.0, 5.0)), "CAD", emptyList())
@@ -290,7 +321,7 @@ class CoreTest {
         fun check(p: String, vararg v: Double) = v.forEachIndexed { i, x -> assertEquals(p, x, h.balances[p]!![i], 1e-9) }
         // Alex: 30 dinner + 7.50 cab - 9 paid. Jo: 30 + 7.50 - 6.
         check("Sam", -60.0, -30.0, -30.0); check("Alex", 28.5, -1.5, -1.5); check("Jo", 31.5, 31.5, 31.5)
-        assertEquals(3, h.notes.size); assertEquals("Jo", h.people.first())
+        assertEquals(4, h.notes.size); assertTrue("says who it left out", h.notes.any { "Nobody" in it }); assertEquals("Jo", h.people.first())
         assertTrue(Debts.history(grid("Date,Item,Amount,Paid by", "2026-12-01,Tea,5,Sam"), SchemaDetector.detect(grid("Date,Item,Amount,Paid by", "2026-12-01,Tea,5,Sam"))!!, emptyList(), today).balances.isEmpty())
     }
 
@@ -299,7 +330,7 @@ class CoreTest {
         val h = DebtHistory(listOf(today), mapOf("A" to listOf(30.0), "B" to listOf(0.6), "C" to listOf(-30.6)), "CAD", emptyList(), waiting = mapOf(("A" to "C") to 10.0))
         val owing = Reminders.owing(h); assertEquals(setOf("A"), owing.keys); assertEquals(20.0, owing["A"]!!.sumOf { it.amount }, 1e-9)
         val r = Reminders.write("A", "a@example.com", owing["A"]!!, "CAD", mapOf("C" to "c@example.com"), null)
-        assertEquals("Reminder: you owe \$20.00", r.subject); assertTrue(r.body, "\$20.00 to C (e-transfer: c@example.com)" in r.body)
+        assertEquals("Reminder: you owe 20.00 CAD", r.subject); assertTrue(r.body, "20.00 CAD to C (e-transfer: c@example.com)" in r.body)
         val mail = String(java.util.Base64.getUrlDecoder().decode(Reminders.encode(r.copy(name = "É", subject = "Hi\r\nBcc: x@example.com"))))
         assertEquals(1, Regex("(?m)^(To|Bcc|Cc):").findAll(mail).count())
         listOf("a@example.com\r\nBcc: b@example.com", "a@example.com, b@example.com", "a@b", "").forEach { assertFalse(it, Reminders.isEmail(it)) }
@@ -324,6 +355,42 @@ class CoreTest {
         sheet.zip(ours).forEach { (a, b) -> assertEquals(a.from to a.to, b.from to b.to); assertEquals(a.amount, b.amount, 0.005) }
     }
 
+    /** Records every payment still owed, one at a time, as the app does, and checks that nobody owes anything afterwards. */
+    private fun settleAll(start: Xlsx, tab: String): Xlsx {
+        var x = start; fun state(): Triple<Grid, Schema, DebtHistory> { val g = x.grid(tab); val s = SchemaDetector.detect(g)!!; return Triple(g, s, Debts.history(g, s, x.sheetNames.filter { it != tab }.map { x.grid(it) }, today)) }
+        var steps = 0
+        while (true) {
+            val (g, s, h) = state(); val t = Reminders.unpaid(h).firstOrNull() ?: break; assertTrue(steps++ < 50)
+            val place = h.repayments; val to = place?.tab ?: tab; val before = x.grid(to); val row = place?.row ?: s.nextRow(g)
+            val values = place?.values(t, today) ?: s.toRow(Draft(today, "Repayment", t.amount, h.currency, payers = listOf(Payer(t.from)), participants = listOf(t.to)))
+            values.keys.forEach { assertTrue("$to row ${row + 1} is free", before.cell(row, it).let { c -> c.isBlank && !c.isFormula }) }
+            x = Xlsx.open(x.write(to, row, values, true, null)); val after = x.grid(to)
+            for (r in before.rows.indices) if (r != row) before.rows[r].forEachIndexed { c, v -> assertEquals(v.isFormula, after.cell(r, c).isFormula); if (!v.isFormula) assertEquals(v.text, after.cell(r, c).text) }
+            val now = state().third
+            assertEquals(h.now.getValue(t.from) - t.amount, now.now[t.from] ?: 0.0, 0.005); assertEquals(h.now.getValue(t.to) + t.amount, now.now[t.to] ?: 0.0, 0.005)
+        }
+        println("$tab: settled in $steps payments, in ${state().third.repayments?.tab ?: tab}"); assertTrue(steps > 0)
+        return x
+    }
+    @Test fun markingPaidSettlesTheDemo() { settleAll(Xlsx.open(File("src/main/assets/demo.xlsx").readBytes()), "Expenses") }
+    @Test fun markingPaidSettlesRealWorkbook() {
+        val f = System.getenv("DEBT_SAMPLE")?.let(::File); assumeTrue(f != null); settleAll(Xlsx.open(f!!.readBytes()), "Expenses")
+    }
+
+    @Test fun repaymentsGoWhereTheSheetKeepsThem() {
+        val g = grid("Date,Item,Amount,Paid by,Split between", "2026-12-01,Dinner,60,Alex,\"Alex, Sam, Jo\""); val s = SchemaDetector.detect(g)!!
+        fun history(vararg table: String) = Debts.history(g, s, listOf(Csv(table.joinToString("\n")).grid("Repayments")), today)
+        assertNull("headings alone aren't enough to go by", history("Date,From,Amount,To").repayments)
+        assertNull(Debts.history(g, s, emptyList(), today).repayments)
+        // A part payment, worded like the ones before it. What's sent but not confirmed isn't asked for twice.
+        val h = history("Date,From,Amount,To,Status", "2026-12-02,Sam,5,Alex,Received", "2026-12-03,Jo,8,Alex,Sent", ",,,,", "Total,,13,,")
+        assertEquals(RepaymentPlace("Repayments", 3, 1, 2, 3, 4, "Received", 0, true), h.repayments)
+        assertEquals(mapOf("Sam" to 15.0, "Jo" to 12.0), Reminders.unpaid(h).associate { it.from to it.amount })
+        assertEquals(mapOf(1 to Value.Text("Sam"), 2 to Value.Number(4.5), 3 to Value.Text("Alex"), 4 to Value.Text("Received"), 0 to Value.Date(today, true)), h.repayments!!.values(Transfer("Sam", "Alex", 4.5), today))
+        assertEquals("✓", history("From,Amount,To,Received", "Sam,5,Alex,✓").repayments!!.received)
+        history("From,Amount,To,Received", "Sam,5,Alex,TRUE").let { assertNull("tick boxes", it.repayments); assertEquals(15.0, it.now["Sam"]!!, 1e-9) }
+    }
+
     @Test fun demoWorksFromStartToFinish() {
         val x = Xlsx.open(File("src/main/assets/demo.xlsx").readBytes()); val g = x.grid("Expenses"); val s = SchemaDetector.detect(g)!!
         assertEquals(12, Entry.all(g, s).size); assertEquals(emptyList<String>(), s.missingForDebts); assertEquals(setOf("Alex", "Jordan", "Priya", "Sam"), s.people.toSet())
@@ -339,5 +406,12 @@ class CoreTest {
 
     @Test fun fullScreenAdOnlyOnEveryThirdReceipt() {
         org.junit.Assert.assertEquals(listOf(false, false, true), (1..3).map { app.tally.receipts.ads.fullScreenAdDue(it) })
+    }
+
+    @Test fun readsTheSheetChosenInGooglesPicker() {
+        val id = "1AbCdEfGhIjKlMnOpQrStUvWxYz_0123456789-abcd"
+        org.junit.Assert.assertEquals(id, app.tally.receipts.data.GooglePicker.firstId(id))
+        org.junit.Assert.assertEquals(id, app.tally.receipts.data.GooglePicker.firstId("$id,2ZyXwVuTsRqPoNmLkJiHgFeDcBa_0123456789-zyxw"))
+        listOf("", ",", "short", "../../other/path/that/is/long/enough").forEach { org.junit.Assert.assertNull(app.tally.receipts.data.GooglePicker.firstId(it)) }
     }
 }

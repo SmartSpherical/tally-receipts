@@ -2,12 +2,16 @@ package app.tally.receipts.data
 
 import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import app.tally.receipts.core.*
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationRequest.ResourceParameter
+import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -51,7 +55,9 @@ interface SheetSource {
 }
 
 /** A message that is safe and useful to show as is. */
-class UserError(message: String) : Exception(message)
+open class UserError(message: String) : Exception(message)
+/** Tally has no access to this Google Sheet until the user picks it in Google's file picker. */
+class NeedsPick(val id: String) : UserError("Tally now asks for one Google Sheet at a time. Choose this sheet again to keep using it.")
 class NeedsConsent(val intent: PendingIntent) : Exception()
 
 /**
@@ -67,7 +73,7 @@ class FileSource(private val context: Context, private val uri: Uri) : SheetSour
 
     private fun bytes(): ByteArray {
         if (resolver.getType(uri) == "application/vnd.google-apps.spreadsheet")
-            throw UserError("That's a Google Sheet, not a file. Go back and choose \"Paste a Google Sheets link\" instead.")
+            throw UserError("That's a Google Sheet, not a file. Go back and tap \"Choose a Google Sheet\" instead.")
         try {
             return resolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IOException()
         } catch (e: SecurityException) { throw UserError("Access to this file has expired. Choose it again.")
@@ -141,30 +147,61 @@ class DemoSource(context: Context) : SheetSource by FileSource(context, Uri.from
 }
 
 /** A short-lived pass for one Google permission. Throws [NeedsConsent] when the user has to approve it first. */
-suspend fun googleToken(context: Context, scope: String): String = suspendCancellableCoroutine { k ->
-    val request = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(scope))).build()
+suspend fun googleToken(context: Context, scope: String): String =
+    authorize(context, scope).accessToken ?: throw UserError("Google sign-in didn't finish. Try again.")
+
+private suspend fun authorize(context: Context, scope: String, more: AuthorizationRequest.Builder.() -> Unit = {}): AuthorizationResult = suspendCancellableCoroutine { k ->
+    // Each permission is asked for by itself, so an older and wider one is never picked up along with it.
+    val request = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(scope))).setOptOutIncludingGrantedScopes(true).apply(more).build()
     Identity.getAuthorizationClient(context).authorize(request)
         .addOnSuccessListener { r ->
             val pending = r.pendingIntent
-            when {
-                r.hasResolution() && pending != null -> k.resumeWithException(NeedsConsent(pending))
-                r.accessToken != null -> k.resume(r.accessToken!!)
-                else -> k.resumeWithException(UserError("Google sign-in didn't finish. Try again."))
-            }
+            if (r.hasResolution() && pending != null) k.resumeWithException(NeedsConsent(pending)) else k.resume(r)
         }
         .addOnFailureListener { e ->
             k.resumeWithException(UserError(
-                if (e is ApiException && e.statusCode in setOf(8, 10)) "Google access isn't set up for this build of the app yet. See \"Google Sheets links\" in the README."
+                if (e is ApiException && e.statusCode in setOf(8, 10)) "Google access isn't set up for this build of the app yet. See \"Google Sheets\" in the README."
                 else "Couldn't sign in to Google. Check your connection and try again."))
         }
 }
 
-/** A native Google Sheet, edited through the Sheets API as the signed-in user. */
+/**
+ * Google's own file picker. Choosing a sheet there is what gives Tally access to it, and to nothing else in Drive.
+ * It opens through [NeedsConsent]. [only] narrows it to one sheet that was opened before.
+ */
+object GooglePicker {
+    /** Covers only files the user picks for Tally. */
+    const val SCOPE = "https://www.googleapis.com/auth/drive.file"
+
+    suspend fun open(context: Context, only: String?): String? = picked(authorize(context, SCOPE) {
+        setPrompt(AuthorizationRequest.Prompt.CONSENT) // otherwise the picker is skipped once any sheet has been chosen
+        addResourceParameter(ResourceParameter.PICKER_OAUTH_TRIGGER, "true")
+        addResourceParameter(ResourceParameter.PICKER_MIMETYPES, "application/vnd.google-apps.spreadsheet")
+        if (only != null) addResourceParameter(ResourceParameter.PICKER_FILE_IDS, only)
+    })
+
+    /** The sheet chosen, or null if [data] didn't come from the picker or nothing was chosen. */
+    fun picked(context: Context, data: Intent?): String? =
+        try { data?.let { picked(Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(it)) } } catch (e: ApiException) { null }
+
+    /** True when Google refused, rather than the user simply backing out. */
+    fun failed(context: Context, data: Intent?): Boolean {
+        if (data == null) return false
+        return try { Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data); false
+        } catch (e: ApiException) { android.util.Log.w("Tally", "Google's file picker closed with status ${e.statusCode}"); e.statusCode != CommonStatusCodes.CANCELED }
+    }
+
+    private fun picked(result: AuthorizationResult) = result.tokenResponseParams?.getString("picked_file_ids")?.let(::firstId)
+    /** Ids arrive separated by commas. */
+    fun firstId(ids: String) = ids.split(',', ' ').map { it.trim() }.firstOrNull { it.matches(Regex("[A-Za-z0-9_-]{20,}")) }
+}
+
+/** A native Google Sheet the user picked, edited through the Sheets API as the signed-in user. */
 class GoogleSheetSource(private val context: Context, private val id: String) : SheetSource {
     private var meta: JSONObject? = null
 
     private suspend fun call(path: String, body: JSONObject? = null): JSONObject {
-        val token = googleToken(context, "https://www.googleapis.com/auth/spreadsheets")
+        val token = try { googleToken(context, GooglePicker.SCOPE) } catch (e: NeedsConsent) { throw NeedsPick(id) }
         return withContext(Dispatchers.IO) {
             val c = URL("https://sheets.googleapis.com/v4/spreadsheets/$id$path").openConnection() as HttpURLConnection
             try {
@@ -174,8 +211,9 @@ class GoogleSheetSource(private val context: Context, private val id: String) : 
                 if (body != null) { c.requestMethod = "POST"; c.doOutput = true; c.setRequestProperty("Content-Type", "application/json"); c.outputStream.use { it.write(body.toString().encodeToByteArray()) } }
                 when (val code = c.responseCode) {
                     in 200..299 -> JSONObject(c.inputStream.use { it.readBytes() }.decodeToString())
-                    401, 403 -> throw UserError("Your Google account can't edit this sheet. Ask its owner for edit access.")
-                    404 -> throw UserError("That sheet doesn't exist, or your account can't see it.")
+                    // Reading fails like this when the sheet hasn't been picked, or is no longer shared with this account.
+                    403, 404 -> throw if (body == null) NeedsPick(id) else UserError("Your Google account can't edit this sheet. Ask its owner for edit access.")
+                    401 -> throw UserError("Google sign-in didn't finish. Try again.")
                     429 -> throw UserError("Google is busy right now. Wait a minute and try again.")
                     else -> throw UserError("Google Sheets had a problem (error $code). Try again.")
                 }
@@ -289,6 +327,7 @@ class GoogleSheetSource(private val context: Context, private val id: String) : 
                 is Value.Raw -> fields += ",userEnteredFormat.numberFormat"
                 // Typed values: receipt text can never be interpreted as a formula.
                 is Value.Text -> cell.put("userEnteredValue", JSONObject().put("stringValue", v.text))
+                is Value.Flag -> cell.put("userEnteredValue", JSONObject().put("boolValue", v.on))
                 is Value.Number -> cell.put("userEnteredValue", JSONObject().put("numberValue", v.number))
                 is Value.Date -> {
                     cell.put("userEnteredValue", JSONObject().put("numberValue", Dates.toSerial(v.date)))
@@ -316,7 +355,6 @@ class GoogleSheetSource(private val context: Context, private val id: String) : 
     companion object {
         /** Further down than columns are worked out from. */
         private const val PREVIEW_ROWS = 320
-        fun idFrom(link: String) = Regex("/spreadsheets/(?:u/\\d+/)?d/([A-Za-z0-9_-]{20,})").find(link)?.groupValues?.get(1)
     }
 }
 

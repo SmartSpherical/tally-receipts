@@ -31,8 +31,8 @@ enum class Screen { CONNECT, HOME, DEBTS, REMINDERS, REVIEW, COLUMNS }
 /** An entry's second line in the list. */
 val Entry.subtitle get() = listOfNotNull(dateText?.let(::niceDate), payers.joinToString(" + ").ifEmpty { null }?.let { "$it paid" }).joinToString("  ·  ")
 val Entry.amount get() = total?.let { String.format(Locale.getDefault(), "%,.2f", it) } ?: ""
-/** Names the currency when it isn't the one most of the sheet is in. */
-fun Entry.amount(rates: Rates?) = if (rates == null || amount.isEmpty() || currency == null || currency == rates.base) amount else "$amount $currency"
+/** The amount with its currency. In a sheet that mixes them, an entry without one counts as the main one. */
+fun Entry.amount(rates: Rates?) = (currency ?: rates?.base).let { if (amount.isEmpty()) "" else Money.label(amount, it) }
 
 /** What's on the review screen. Everything is text while it is being edited. */
 data class Form(
@@ -80,11 +80,13 @@ data class UiState(
     val undoable: Boolean = false,
     /** Why the spreadsheet isn't showing; stays on screen until it loads. */
     val loadError: String? = null,
+    /** The Google Sheet to choose again before it can be opened. */
+    val repick: String? = null,
     /** True for a moment after a receipt is safely in the sheet. */
     val justSaved: Boolean = false,
 )
 
-private class Saved(val tab: String, val row: Int, val written: Map<Int, Value>, val before: Map<Int, Value>, val undone: String)
+private class Saved(val tab: String, val row: Int, val written: Map<Int, Value>, val before: Map<Int, Value>, val undone: String, val payment: Boolean = false)
 
 class TallyViewModel(app: Application) : AndroidViewModel(app) {
     var ui by mutableStateOf(UiState()); private set
@@ -94,6 +96,8 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     private var source: SheetSource? = null
     private var saved: Saved? = null
     private var retry: (() -> Unit)? = null
+    /** What to do with the outcome of Google's file picker while it's open. */
+    private var picking: ((String?) -> Unit)? = null
     private var job: Job? = null
     /** Who owes what, worked out while the sheet is on screen so it opens straight away. */
     private var ahead: Deferred<DebtSnapshot>? = null
@@ -120,15 +124,20 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun run(label: String, block: suspend () -> Unit) {
         if (ui.busy != null) return
-        ui = ui.copy(busy = label, message = null)
+        ui = ui.copy(busy = label, message = null, repick = null)
         job = viewModelScope.launch {
+            var pick: String? = null
             try { block() } catch (e: CancellationException) { throw e
             } catch (e: NeedsConsent) { retry = { run(label, block) }; ui = ui.copy(consent = e.intent)
+            } catch (e: NeedsPick) {
+                // Straight to the picker if they asked for this sheet; explained first if Tally was opening it by itself.
+                if (ui.schema != null || ui.screen == Screen.CONNECT) pick = e.id else { ui = ui.copy(repick = e.id); say(e.message!!) }
             } catch (e: UserError) { say(e.message!!)
             } catch (e: IllegalArgumentException) { say(e.message ?: "Something in this sheet couldn't be read.")
             } catch (e: OutOfMemoryError) { say("This spreadsheet is too big for this phone's memory.")
             } catch (e: Exception) { android.util.Log.e("Tally", label, e); say("Something went wrong. Nothing else was changed.")
             } finally { ui = ui.copy(busy = null) }
+            pick?.let(::chooseGoogleSheet)
         }
     }
 
@@ -142,7 +151,18 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     fun edit(change: (Form) -> Form) { ui = ui.copy(form = change(ui.form)) }
 
     fun consentLaunched() { ui = ui.copy(consent = null) }
-    fun consentResult(granted: Boolean) { val again = retry; retry = null; if (granted) again?.invoke() else say("Tally can't do that without your permission.") }
+    fun consentResult(granted: Boolean, data: Intent?) {
+        val again = retry; val chosen = picking; retry = null; picking = null
+        val sheet = if (granted) GooglePicker.picked(getApplication(), data) else null
+        when {
+            chosen != null && granted -> chosen(sheet)
+            // Backing out of the picker needs no message.
+            chosen != null -> if (GooglePicker.failed(getApplication(), data)) say("Google couldn't open your sheets. Check your connection and try again.")
+            sheet != null -> connect("google:$sheet") // Android closed Tally while the picker was open
+            granted -> again?.invoke()
+            else -> say("Tally can't do that without your permission.")
+        }
+    }
 
     // ----- Connecting -----
 
@@ -150,17 +170,37 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { getApplication<Application>().contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
         connect(uri.toString())
     }
-    fun connectLink(link: String) {
-        val id = GoogleSheetSource.idFrom(link) ?: return say("That isn't a Google Sheets link. It should contain docs.google.com/spreadsheets.")
-        connect("google:$id")
+    /**
+     * Opens Google's file picker, for just [only] when that sheet was used before.
+     * Google Play services from before 2026 lets people choose a sheet, but never says which one.
+     */
+    fun chooseGoogleSheet(only: String? = null) {
+        if (ui.busy != null) return
+        fun outdated(what: String) = say("$what Update Google Play services, then try again.")
+        val done = { chosen: String? -> val id = chosen ?: only; if (id != null) connect("google:$id", picked = true) else outdated("Tally couldn't tell which sheet you chose.") }
+        ui = ui.copy(busy = "Opening Google Drive", message = null)
+        job = viewModelScope.launch {
+            val result = runCatching { GooglePicker.open(getApplication(), only) }
+            ui = ui.copy(busy = null)
+            result.onSuccess { id -> if (id != null) done(id) else outdated("Google's file picker didn't open.") }.onFailure { e ->
+                when (e) {
+                    is NeedsConsent -> { picking = done; ui = ui.copy(consent = e.intent) }
+                    is CancellationException -> throw e
+                    else -> say((e as? UserError)?.message ?: "Couldn't open Google Drive. Try again.")
+                }
+            }
+        }
     }
     /** Starts the demo afresh each time. */
     fun tryDemo() = connect(DemoSource.STORED, fresh = true)
     val isDemo get() = stored == DemoSource.STORED
 
-    private fun connect(stored: String, fresh: Boolean = false) = run("Opening your spreadsheet") {
+    /** [picked] means the user has just chosen this Google Sheet, so asking them to choose it again wouldn't help. */
+    private fun connect(stored: String, fresh: Boolean = false, picked: Boolean = false) = run("Opening your spreadsheet") {
         if (fresh) withContext(Dispatchers.IO) { ledger.resetDemo() }
-        val s = ledger.open(stored); val title = s.title(); val tabs = s.tabs()
+        val s = ledger.open(stored)
+        val title = try { s.title() } catch (e: NeedsPick) { if (picked) throw UserError("Google didn't let Tally open that sheet. Check that your account can edit it, then try again.") else throw e }
+        val tabs = s.tabs()
         // Go back to the tab it was left on, or else the one that looks most like an expense list.
         val last = ledger.recents.firstOrNull { it.stored == stored }?.tab?.takeIf { it in tabs }?.let { t -> s.grid(t).takeIf { ledger.schema(stored, t, it) != null }?.let { t to it } }
         val (tab, grid) = last ?: best(s, tabs)
@@ -206,7 +246,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         arranging?.cancel(); this.grid = grid; filtered = stored
         prefs.edit { putString("tab", tab) }
         ledger.opened(Recent(stored, ui.title, tab, LocalDate.now()))
-        ui = ui.copy(sheets = ledger.recents, tab = tab, schema = schema, nextRow = next, recent = recent, shown = shown, sort = sort, filter = filter, rates = rates, loadError = null)
+        ui = ui.copy(sheets = ledger.recents, tab = tab, schema = schema, nextRow = next, recent = recent, shown = shown, sort = sort, filter = filter, rates = rates, loadError = null, repick = null)
         prepareDebts(); prepareChoices()
     }
 
@@ -268,13 +308,13 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     private fun prepareChoices() {
         choosing?.cancel()
         val all = ui.recent
-        val s = source; val sheet = stored; val tab = ui.tab; val tabs = ui.tabs
+        val s = source; val sheet = stored; val tab = ui.tab; val tabs = ui.tabs; val grid = grid; val schema = ui.schema
         choosing = viewModelScope.launch {
             val found = withContext(Dispatchers.Default) { Choices(all) }; ui = ui.copy(choices = found)
             val rates = if (found.currencies.size < 2 || s == null) null else {
                 // Without the sheet's own table, rates set in Tally still work.
                 val others = try { s.previews(tabs - tab).filterNotNull() } catch (e: CancellationException) { throw e } catch (e: Exception) { emptyList() }
-                withContext(Dispatchers.Default) { Rates.find(others, all.mapNotNull { it.currency }, ledger.rates(sheet)) }
+                withContext(Dispatchers.Default) { Rates.find(others, all.mapNotNull { it.currency }, ledger.rates(sheet), grid, schema) }
             }
             if (rates != ui.rates) { ui = ui.copy(rates = rates); arrange() }
         }
@@ -301,6 +341,27 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         val people = d.history.people.map { n -> saved.people.firstOrNull { it.name == n } ?: d.contacts.emails[n].let { ReminderPerson(n, it ?: "", it != null && n !in d.contacts.optedOut) } }
         ui = ui.copy(screen = screen, debts = d, reminders = saved.copy(people = people))
     }
+
+    /** Records that [t] was paid: in the sheet's own repayments table, or as an entry that cancels the debt if it has none. */
+    fun markPaid(t: Transfer) = run("Recording payment") {
+        val s = source ?: return@run; val was = ui.debts ?: return@run; val shown = ui.schema ?: return@run; val tab = ui.tab
+        checking?.cancel()
+        // Someone may have recorded it already, so work it all out again first.
+        val now = ledger.debts(s, stored, tab); confirmed = true
+        if (Reminders.unpaid(now.history) != Reminders.unpaid(was.history)) {
+            showDebts(now); throw UserError("The sheet has changed, so nothing was recorded. Check the new amounts, then try again.")
+        }
+        val place = now.history.repayments; val today = LocalDate.now()
+        val (to, row, values) = if (place != null) Triple(place.tab, place.row, place.values(t, today)) else {
+            val (grid, schema) = reread(s, shown)
+            Triple(tab, schema.nextRow(grid), schema.toRow(Draft(today, "Repayment", t.amount, now.history.wording, payers = listOf(Payer(t.from)), participants = listOf(t.to))))
+        }
+        s.write(to, row, values)
+        saved = Saved(to, row, values, values.mapValues { Value.Clear }, "Payment removed", payment = true)
+        show(tab, s.grid(tab)); showDebts(ledger.debts(s, stored, tab))
+        say("Payment added to $to, row ${row + 1}", undo = true)
+    }
+
     fun setReminders(change: (ReminderSettings) -> ReminderSettings) { ui = ui.copy(reminders = change(ui.reminders)); ledger.save(stored, ui.tab, ui.reminders) }
 
     fun setAutomatic(on: Boolean) {
@@ -491,7 +552,11 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             if (!intact) throw UserError("That row has been edited since, so it was left alone.")
             s.write(last.tab, last.row, last.before, carry = false)
             saved = null
-            show(last.tab, s.grid(last.tab)); say(last.undone)
+            // A payment can be in another tab, so stay on the one that's open.
+            val tab = if (last.payment) ui.tab else last.tab
+            show(tab, s.grid(tab))
+            if (last.payment && ui.screen == Screen.DEBTS) showDebts(ledger.debts(s, stored, tab))
+            say(last.undone)
         }
     }
 }

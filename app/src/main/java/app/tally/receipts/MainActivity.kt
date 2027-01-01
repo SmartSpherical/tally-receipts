@@ -29,7 +29,7 @@ class MainActivity : ComponentActivity() {
 
     private val pickFile = registerForActivityResult(OpenDocument()) { it?.let(vm::connectFile) }
     private val pickPhoto = registerForActivityResult(PickVisualMedia()) { it?.let(vm::scan) }
-    private val consent = registerForActivityResult(StartIntentSenderForResult()) { vm.consentResult(it.resultCode == Activity.RESULT_OK) }
+    private val consent = registerForActivityResult(StartIntentSenderForResult()) { vm.consentResult(it.resultCode == Activity.RESULT_OK, it.data) }
     private val scanner = registerForActivityResult(StartIntentSenderForResult()) { r ->
         if (r.resultCode == Activity.RESULT_OK) GmsDocumentScanningResult.fromActivityResultIntent(r.data)?.pages?.firstOrNull()?.imageUri?.let(vm::scan)
     }

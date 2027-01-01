@@ -7,7 +7,7 @@ class Entry(val row: Int, private val grid: Grid, private val schema: Schema) {
     private inner class Facts {
         val read = schema.debtPart(grid, row - 1)
         val payers = read.payers.map { it.name }
-        val currency = read.currency?.uppercase()
+        val currency = read.currency?.let(Money::display)
         val title = first(Role.DESCRIPTION) ?: "Row $row"
         val category = first(Role.CATEGORY)
     }
@@ -30,7 +30,7 @@ class Entry(val row: Int, private val grid: Grid, private val schema: Schema) {
 
     companion object {
         /** Everything entered in the sheet, the last row first. */
-        fun all(grid: Grid, schema: Schema, next: Int = schema.nextRow(grid)) = (next - 1 downTo schema.headerRow + 1).filter { schema.isEntry(grid, it) }.map { Entry(it + 1, grid, schema) }
+        fun all(grid: Grid, schema: Schema, next: Int = schema.nextRow(grid)) = (next - 1 downTo schema.headerRow + 1).filter { schema.isRecord(grid, it) }.map { Entry(it + 1, grid, schema) }
     }
 }
 
@@ -72,7 +72,7 @@ data class Filter(
             (from == null || e.date?.let { it >= from } == true) && (to == null || e.date?.let { it <= to } == true) &&
                 (low == null || price(e)?.let { it >= low } == true) && (high == null || price(e)?.let { it <= high } == true) &&
                 (paid.isEmpty() || e.payers.any { it.lowercase() in paid }) &&
-                (split.isEmpty() || e.people.any { it.lowercase() in split || Debts.meansEveryone(it) }) &&
+                (split.isEmpty() || e.people.any { it.lowercase() in split || Names.meansEveryone(it) }) &&
                 (kinds.isEmpty() || e.category?.lowercase() in kinds) && (currencies.isEmpty() || e.currency in currencies) &&
                 (words.isEmpty() || e.says(words))
         }
@@ -82,7 +82,7 @@ data class Filter(
 /** The values there are to filter by, most used first. */
 class Choices(entries: List<Entry>) {
     val payers = common(entries.flatMap { it.payers })
-    val people = common(entries.flatMap { it.people }.filterNot(Debts::meansEveryone))
+    val people = common(entries.flatMap { it.people }.filterNot(Names::isGroup))
     val categories = common(entries.mapNotNull { it.category })
     val currencies = common(entries.mapNotNull { it.currency })
     val dates = entries.any { it.date != null }

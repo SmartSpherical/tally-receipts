@@ -22,6 +22,7 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
     private val sheets: List<SheetRef>
     private val shared: List<String>
     private val dateStyles: Set<Int>
+    private val moneyStyles: Map<Int, String>
     private val date1904: Boolean
     val sheetNames get() = sheets.filter { !it.hidden }.map { it.name }
 
@@ -38,7 +39,7 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         }
         sheets = list; date1904 = d1904
         shared = parts["xl/sharedStrings.xml"]?.let { readShared(it) } ?: emptyList()
-        dateStyles = parts["xl/styles.xml"]?.let { readDateStyles(it) } ?: emptySet()
+        val styles = parts["xl/styles.xml"]?.let { readStyles(it) }; dateStyles = styles?.first ?: emptySet(); moneyStyles = styles?.second ?: emptyMap()
         require(sheets.isNotEmpty()) { "This doesn't look like a spreadsheet." }
     }
 
@@ -98,12 +99,13 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         val n = if (type == null || type == "n") v?.toDoubleOrNull() else null
         val isDate = n != null && style in dateStyles
         val s = when {
+            type == "b" -> if (v == "1" || v.equals("true", true)) "TRUE" else "FALSE"
             type == "s" -> shared.getOrElse(v?.toIntOrNull() ?: -1) { "" }
             isDate -> Dates.fromSerial(n!! + if (date1904) 1462 else 0).toString()
             n != null && n % 1.0 == 0.0 && n < 1e15 -> n.toLong().toString()
             else -> v ?: ""
         }
-        r[col] = Cell(s, n, formula, isDate)
+        r[col] = Cell(s, n, formula, isDate, if (n != null && !isDate) moneyStyles[style] else null)
     }
 
     private fun parse(ref: SheetRef, xml: ByteArray, rules: MutableList<Pair<List<Area>, String>>?, limit: Int): Pair<List<List<Cell>>, List<Area>> {
@@ -170,6 +172,7 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
             cells[col] = when (value) {
                 is Value.Clear -> "$head/>"
                 is Value.Raw -> value.data
+                is Value.Flag -> "$head t=\"b\"><v>${if (value.on) 1 else 0}</v></c>"
                 is Value.Number -> "$head><v>${value.number.toBigDecimal().toPlainString()}</v></c>"
                 is Value.Date -> "$head><v>${Dates.toSerial(value.date) - if (date1904) 1462 else 0}</v></c>"
                 is Value.Text -> "$head t=\"inlineStr\"><is><t xml:space=\"preserve\">${escape(value.text)}</t></is></c>"
@@ -316,8 +319,11 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
             return out
         }
 
-        private fun readDateStyles(bytes: ByteArray): Set<Int> {
-            val formats = mutableMapOf<Int, String>(); val out = mutableSetOf<Int>(); var inXfs = false; var i = 0
+        private val sign = Regex("\\[\\$([^\\]-]+)[^\\]]*]|(?:CA|US|MX|NZ|HK|[ACRS])?[$]|[€£¥₹₩฿]")
+
+        /** Which styles show dates, and which show a currency. */
+        private fun readStyles(bytes: ByteArray): Pair<Set<Int>, Map<Int, String>> {
+            val formats = mutableMapOf<Int, String>(); val out = mutableSetOf<Int>(); val money = mutableMapOf<Int, String>(); var inXfs = false; var i = 0
             SAXParserFactory.newInstance().newSAXParser().parse(ByteArrayInputStream(bytes), object : Handler() {
                 override fun startElement(u: String?, l: String?, q: String, a: Attributes) {
                     when (q) {
@@ -327,13 +333,14 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
                             val id = a.getValue("numFmtId")?.toInt() ?: 0
                             val code = formats[id]?.replace(Regex("\"[^\"]*\"|\\[[^]]*]|\\\\."), "")?.lowercase()
                             if (id in 14..17 || id == 22 || (code != null && 'y' in code || code != null && 'd' in code)) out += i
+                            else (formats[id]?.let { f -> sign.find(f)?.let { it.groupValues[1].ifEmpty { it.value } } } ?: "$".takeIf { id in 5..8 || id == 44 })?.let { Money.known(it.trim()) }?.let { money[i] = it }
                             i++
                         }
                     }
                 }
                 override fun endElement(u: String?, l: String?, q: String) { if (q == "cellXfs") inXfs = false }
             })
-            return out
+            return out to money
         }
     }
 }

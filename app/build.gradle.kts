@@ -17,8 +17,8 @@ android {
         applicationId = "com.smartspherical.tally"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6.1"
         // Google's public test ads. Every build uses these except a store (release) build.
         manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713"
         buildConfigField("String", "AD_BANNER", "\"ca-app-pub-3940256099942544/9214589741\"")
@@ -60,7 +60,7 @@ dependencies {
     implementation("androidx.work:work-runtime:2.10.0")
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
-    implementation("com.google.android.gms:play-services-auth:21.4.0")
+    implementation("com.google.android.gms:play-services-auth:21.6.0")
     implementation("com.google.android.gms:play-services-ads:25.5.0")
     implementation("com.android.billingclient:billing:9.1.0")
     implementation("com.google.android.ump:user-messaging-platform:4.0.0")

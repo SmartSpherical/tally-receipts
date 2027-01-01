@@ -54,6 +54,7 @@ class Csv(text: String) {
                 is Value.Clear -> ""
                 is Value.Raw -> v.data
                 is Value.Date -> v.date.toString()
+                is Value.Flag -> if (v.on) "TRUE" else "FALSE"
                 is Value.Number -> v.number.toBigDecimal().toPlainString()
                 // A receipt must never be able to plant a formula.
                 is Value.Text -> if (v.text.firstOrNull() in setOf('=', '+', '-', '@')) "'" + v.text else v.text

@@ -35,6 +35,8 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.tally.receipts.*
+import app.tally.receipts.ads.Ads
+import app.tally.receipts.ads.BannerAd
 import app.tally.receipts.core.*
 import app.tally.receipts.data.reminders
 import java.time.LocalDate
@@ -46,17 +48,19 @@ import kotlin.math.*
 private val LightLines = listOf(Color(0xFF257DE0), Color(0xFFF47230), Color(0xFF00B894), Color(0xFFF2A600))
 private val DarkLines = listOf(Color(0xFF338CED), Color(0xFFE76624), Color(0xFF00A888), Color(0xFFD28E05))
 
-private fun sum(d: Double) = String.format(Locale.getDefault(), "$%,.2f", abs(d))
+private fun sum(d: Double, currency: String?) = String.format(Locale.getDefault(), "%,.2f", abs(d)).let { Money.label(it, currency ?: "$") }
 private fun says(d: Double) = when { d >= DebtHistory.SETTLED -> "owes"; d <= -DebtHistory.SETTLED -> "is owed"; else -> "settled up" }
 
 @Composable
-internal fun DebtsScreen(vm: TallyViewModel) {
+internal fun DebtsScreen(vm: TallyViewModel, ads: Ads) {
     val h = vm.ui.debts?.history ?: return
     // A person keeps their colour for as long as they're shown, whoever else comes and goes.
     val slots = remember(h) { mutableStateMapOf<String, Int>().apply { h.people.take(4).forEachIndexed { i, n -> put(n, i) } } }
     var picked by remember(h) { mutableStateOf<LocalDate?>(null) }
     var rates by rememberSaveable { mutableStateOf(false) }
     if (rates) RatesSheet(vm) { rates = false }
+    var paying by remember(h) { mutableStateOf<Transfer?>(null) }
+    paying?.let { t -> PaidDialog(t, h.currency, h.repayments?.tab ?: vm.ui.tab, { paying = null }) { paying = null; vm.markPaid(it) } }
     var range by rememberSaveable { mutableStateOf(Range.ALL) }
     val view = remember(h, range) { range.of(h, LocalDate.now()) }
     val colors = if (isSystemInDarkTheme()) DarkLines else LightLines
@@ -70,13 +74,15 @@ internal fun DebtsScreen(vm: TallyViewModel) {
                 h.notes.forEach { Text(it, Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 return@Column
             }
+            // Wrong-looking balances need explaining before they're read, not after.
+            if (h.incomplete) h.notes.forEach { Text(it, Modifier.padding(top = 10.dp), color = MaterialTheme.colorScheme.error) }
             Spacer(Modifier.height(18.dp))
             Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.padding(16.dp)) {
                     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(picked?.let { niceDate(it.toString()) } ?: "Balances today", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                         if (picked != null) TextButton({ picked = null }) { Text("Back to today") }
-                        else h.currency?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        else h.currency?.takeIf { it != "$" }?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
                     Spacer(Modifier.height(8.dp))
                     DebtGraph(view, slots, colors, picked) { picked = it }
@@ -93,17 +99,45 @@ internal fun DebtsScreen(vm: TallyViewModel) {
                     Box(Modifier.size(14.dp).then(if (slot != null) Modifier.background(colors[slot], CircleShape) else Modifier.border(1.5.dp, MaterialTheme.colorScheme.outline, CircleShape)))
                     Text(n, Modifier.weight(1f).padding(start = 14.dp), style = MaterialTheme.typography.titleMedium)
                     Text(says(v), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (abs(v) >= DebtHistory.SETTLED) Text(sum(v), Modifier.widthIn(min = 88.dp).padding(start = 12.dp), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.End)
+                    if (abs(v) >= DebtHistory.SETTLED) Text(sum(v, h.currency), Modifier.widthIn(min = 88.dp).padding(start = 12.dp), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.End)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
             if (h.people.size > 4) Text("Tap a name to show or hide its line. Up to four fit at once.", Modifier.padding(6.dp, 12.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            h.notes.forEach { Text(it, Modifier.padding(6.dp, 6.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            if (!h.incomplete) h.notes.forEach { Text(it, Modifier.padding(6.dp, 6.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            val unpaid = remember(h) { Reminders.unpaid(h) }
+            if (picked == null && unpaid.isNotEmpty()) {
+                Section("To settle up", null)
+                unpaid.forEach { t ->
+                    Row(Modifier.fillMaxWidth().padding(start = 6.dp).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${t.from} pays ${t.to}", style = MaterialTheme.typography.titleMedium)
+                            Text(sum(t.amount, h.currency), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton({ paying = t }, Modifier.semantics { contentDescription = "Mark ${t.from}'s payment to ${t.to} as paid" }, enabled = vm.ui.busy == null) { Text("Mark as paid") }
+                    }
+                }
+            }
             if (vm.ui.rates != null) TextButton({ rates = true }, enabled = vm.ui.busy == null) { Text("Exchange rates") }
+            BannerAd(ads, "debts")
             Spacer(Modifier.height(20.dp))
         }
         if (h.balances.isNotEmpty()) Box(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) { BigButton("Email reminders") { vm.go(Screen.REMINDERS) } }
     }
+}
+
+/** Asks how much was paid, as it may only be part of the debt. */
+@Composable
+private fun PaidDialog(t: Transfer, currency: String?, tab: String, onClose: () -> Unit, onPaid: (Transfer) -> Unit) {
+    var typed by remember { mutableStateOf(money(t.amount)) }
+    val amount = parseMoney(typed)?.takeIf { it >= 0.01 && it <= t.amount + DebtHistory.SETTLED }
+    AlertDialog(onClose, title = { Text("${t.from} paid ${t.to}") }, text = {
+        Column {
+            Field("Amount", typed, { typed = it }, KeyboardType.Decimal)
+            Text(if (amount == null) "Enter an amount up to ${sum(t.amount, currency)}." else "This is only recorded in \"$tab\". Tally doesn't move any money.",
+                Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodyMedium, color = if (amount == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }, confirmButton = { TextButton({ amount?.let { onPaid(t.copy(amount = it)) } }, enabled = amount != null) { Text("Mark as paid") } }, dismissButton = { TextButton(onClose) { Text("Cancel") } })
 }
 
 /** Shares the width evenly, and scrolls instead of squeezing when the text is large. */
@@ -134,7 +168,7 @@ private fun DebtGraph(h: DebtHistory, slots: Map<String, Int>, colors: List<Colo
     val names = ticks.map { measurer.measure(String.format(Locale.getDefault(), if (step < 1) "%,.2f" else "%,.0f", if (abs(it) < 1e-9) 0.0 else it), label) }
     val first = h.days.first(); val span = max(1L, ChronoUnit.DAYS.between(first, h.days.last()))
     val gutter = names.maxOf { it.size.width }.toFloat()
-    val summary = slots.keys.joinToString { n -> h.balances[n]!!.last().let { "$n ${says(it)}" + if (abs(it) >= DebtHistory.SETTLED) " ${sum(it)}" else "" } }
+    val summary = slots.keys.joinToString { n -> h.balances[n]!!.last().let { "$n ${says(it)}" + if (abs(it) >= DebtHistory.SETTLED) " ${sum(it, h.currency)}" else "" } }
     Canvas(Modifier.fillMaxWidth().height(230.dp).semantics { contentDescription = "Line graph of balances from ${niceDate(first.toString())} to today. $summary" }
         .pointerInput(h, gutter) {
             fun day(x: Float): LocalDate { val left = gutter + 10.dp.toPx(); return first.plusDays(((x - left) / (size.width - left - 6.dp.toPx()) * span).roundToLong().coerceIn(0, span)) }
@@ -198,7 +232,7 @@ internal fun RemindersScreen(vm: TallyViewModel) {
                 Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 10.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(p.name, style = MaterialTheme.typography.titleMedium)
-                        Text(listOfNotNull(owing[p.name]?.let { l -> "owes " + sum(l.sumOf { it.amount }) } ?: "nothing to pay", p.last?.let { "emailed ${niceDate(it.toString())}" }).joinToString("  ·  "), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(listOfNotNull(owing[p.name]?.let { l -> "owes " + sum(l.sumOf { it.amount }, d.history.currency) } ?: "nothing to pay", p.last?.let { "emailed ${niceDate(it.toString())}" }).joinToString("  ·  "), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(p.on, { on -> set { it.copy(on = on) } }, Modifier.semantics { contentDescription = "Remind ${p.name}" })
                 }
@@ -221,7 +255,7 @@ internal fun RemindersScreen(vm: TallyViewModel) {
         AlertDialog({ ask = null }, title = { Text(if (auto) "Turn on automatic reminders?" else if (drafts.size == 1) "Send this reminder?" else "Send ${drafts.size} reminders?") }, text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(if (auto) "Tally will email these people from your Gmail ${if (s.everyDays == 1) "every day" else "every week"} whenever they owe $1 or more, starting around 9 in the morning:" else "From your Gmail, straight away, to:")
-                if (auto) people.forEach { Text("${it.name}, ${it.email}", Modifier.padding(top = 8.dp)) } else drafts.forEach { Text("${it.name}, ${it.to}, ${sum(it.total)}", Modifier.padding(top = 8.dp)) }
+                if (auto) people.forEach { Text("${it.name}, ${it.email}", Modifier.padding(top = 8.dp)) } else drafts.forEach { Text("${it.name}, ${it.to}, ${sum(it.total, d.history.currency)}", Modifier.padding(top = 8.dp)) }
             }
         }, confirmButton = { TextButton({ ask = null; if (auto) vm.setAutomatic(true) else vm.sendReminders() }) { Text(if (auto) "Turn on" else "Send") } }, dismissButton = { TextButton({ ask = null }) { Text("Cancel") } })
     }

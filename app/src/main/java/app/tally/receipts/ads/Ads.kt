@@ -2,8 +2,10 @@ package app.tally.receipts.ads
 
 import android.app.Activity
 import android.content.Context
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
@@ -28,7 +30,7 @@ const val RECEIPTS_PER_AD = 3
 fun fullScreenAdDue(receiptsSinceAd: Int) = receiptsSinceAd >= RECEIPTS_PER_AD
 
 /**
- * A banner on the home screen, and a full-screen ad after every third saved receipt.
+ * A banner at the end of a few screens, never where someone is typing or checking a receipt, and a full-screen ad after every third saved receipt.
  * Nothing loads until any consent question the law requires has been answered.
  * Ad requests carry nothing from receipts or spreadsheets.
  */
@@ -38,14 +40,21 @@ class Ads(private val activity: Activity) {
     private var beginning = false
     private var loading = false
     private var fullScreen: InterstitialAd? = null
-    private var bannerRequested = false
+    private val banners = mutableMapOf<String, Banner>()
 
     private var ready by mutableStateOf(false)
     /** True once ads have been paid away. */
     private var off by mutableStateOf(false)
     private var started = false
-    var bannerHeight by mutableStateOf<Dp>(0.dp); private set
-    var banner by mutableStateOf<AdView?>(null); private set
+
+    /** One screen's banner. Each has its own, as a view can't be in two screens while one slides over the other. */
+    class Banner {
+        var height by mutableStateOf<Dp>(0.dp); internal set
+        var view by mutableStateOf<AdView?>(null); internal set
+        internal var requested = false
+        internal fun clear() { view?.destroy(); view = null; height = 0.dp; requested = false }
+    }
+    fun banner(place: String) = banners.getOrPut(place, ::Banner)
 
     /** Whether the law asks for a way to change the consent answer later; the menu then offers it. */
     var privacyChoices by mutableStateOf(false); private set
@@ -53,7 +62,7 @@ class Ads(private val activity: Activity) {
     /** Called whenever it's known whether ads have been removed. Someone who has paid gets no ad or consent form at all. */
     fun update(removed: Boolean) {
         off = removed
-        if (removed) { destroy(); bannerHeight = 0.dp; bannerRequested = false; privacyChoices = false }
+        if (removed) { destroy(); privacyChoices = false }
         else if (!started) { started = true; start() } else if (ready) loadFullScreen()
     }
 
@@ -80,18 +89,18 @@ class Ads(private val activity: Activity) {
         }
     }
 
-    /** Loads the banner once, for the width it will fill. Takes no space until an ad arrives. */
-    fun loadBanner(widthDp: Int) {
-        if (!ready || off || bannerRequested) return
-        bannerRequested = true
+    /** Loads a screen's banner once, for the width it will fill. Takes no space until an ad arrives. */
+    fun load(banner: Banner, widthDp: Int) {
+        if (!ready || off || banner.requested) return
+        banner.requested = true
         val size = AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(activity, widthDp)
-        banner = AdView(activity).apply {
+        banner.view = AdView(activity).apply {
             setAdSize(size)
             adUnitId = BuildConfig.AD_BANNER
             adListener = object : AdListener() {
-                override fun onAdLoaded() { bannerHeight = size.height.dp }
-                // With no ad to show, leave no gap, and try again the next time Home is opened.
-                override fun onAdFailedToLoad(error: LoadAdError) { if (bannerHeight == 0.dp) { bannerRequested = false; banner = null; destroy() } }
+                override fun onAdLoaded() { banner.height = size.height.dp }
+                // With no ad to show, leave no gap, and try again the next time the screen is opened.
+                override fun onAdFailedToLoad(error: LoadAdError) { if (banner.height == 0.dp) banner.clear() }
             }
             loadAd(AdRequest.Builder().build())
         }
@@ -127,16 +136,23 @@ class Ads(private val activity: Activity) {
         ad.show(activity)
     }
 
-    fun destroy() { banner?.destroy(); banner = null; fullScreen = null }
+    fun destroy() { banners.values.forEach { it.clear() }; fullScreen = null }
 
     private companion object { const val COUNT = "receiptsSinceAd" }
 }
 
+/**
+ * Goes at the end of a screen, well clear of anything that can be tapped, so nobody hits an ad by mistake.
+ * The gap is always there, as a list never loads an item with no height.
+ */
 @Composable
-fun BannerAd(ads: Ads, widthDp: Int, modifier: Modifier = Modifier) {
+fun BannerAd(ads: Ads, place: String) = BoxWithConstraints(Modifier.padding(top = 48.dp)) {
+    val width = maxWidth.value.toInt(); val banner = ads.banner(place)
     val visible = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
-    LaunchedEffect(ads.canShowBanner, visible) { if (visible) ads.loadBanner(widthDp) }
-    val view = ads.banner ?: return
-    DisposableEffect(view, visible) { if (visible) view.resume() else view.pause(); onDispose { view.pause() } }
-    AndroidView({ (view.parent as? android.view.ViewGroup)?.removeView(view); view }, modifier.fillMaxWidth().height(ads.bannerHeight))
+    LaunchedEffect(ads.canShowBanner, visible) { if (visible) ads.load(banner, width) }
+    val view = banner.view
+    if (view != null && banner.height > 0.dp) {
+        DisposableEffect(view, visible) { if (visible) view.resume() else view.pause(); onDispose { view.pause() } }
+        key(view) { AndroidView({ (view.parent as? android.view.ViewGroup)?.removeView(view); view }, Modifier.fillMaxWidth().height(banner.height)) }
+    }
 }

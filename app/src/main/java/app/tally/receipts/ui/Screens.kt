@@ -63,12 +63,12 @@ fun TallyApp(vm: TallyViewModel, ads: Ads, removeAds: RemoveAds, onScan: () -> U
                 (fadeIn(tween(220)) + slideInHorizontally(tween(260)) { if (forward) it / 12 else -it / 12 }) togetherWith fadeOut(tween(120))
             }, label = "screen") { screen ->
                 when (screen) {
-                    Screen.CONNECT -> Connect(vm, onPickFile)
+                    Screen.CONNECT -> Connect(vm, ads, onPickFile)
                     Screen.HOME -> Home(vm, ads, removeAds, onScan, onPhoto)
-                    Screen.DEBTS -> DebtsScreen(vm)
+                    Screen.DEBTS -> DebtsScreen(vm, ads)
                     Screen.REMINDERS -> RemindersScreen(vm)
                     Screen.REVIEW -> Review(vm, onScan)
-                    Screen.COLUMNS -> Columns(vm)
+                    Screen.COLUMNS -> Columns(vm, ads)
                 }
             }
             AnimatedVisibility(ui.busy != null, Modifier.align(Alignment.TopCenter).insideEdges().padding(top = 10.dp), enter = fadeIn() + slideInVertically(), exit = fadeOut()) {
@@ -101,8 +101,7 @@ private const val PRIVACY_POLICY = "https://smartspherical.github.io/Tally-Priva
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Connect(vm: TallyViewModel, onPickFile: () -> Unit) {
-    var linkOpen by rememberSaveable { mutableStateOf(false) }
+private fun Connect(vm: TallyViewModel, ads: Ads, onPickFile: () -> Unit) {
     Column(Modifier.fillMaxSize().insideEdges().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
         if (vm.ui.schema != null) BackButton { vm.go(Screen.HOME) } else Spacer(Modifier.height(72.dp))
         Spacer(Modifier.height(24.dp))
@@ -112,7 +111,7 @@ private fun Connect(vm: TallyViewModel, onPickFile: () -> Unit) {
         Spacer(Modifier.height(32.dp))
         Choice(painterResource(R.drawable.ic_sheet), "Choose a file", "Excel or CSV in Google Drive, OneDrive, Dropbox or on this phone", onPickFile)
         Spacer(Modifier.height(12.dp))
-        Choice(painterResource(R.drawable.ic_link), "Paste a Google Sheets link", "For sheets made in Google Sheets") { linkOpen = true }
+        Choice(painterResource(R.drawable.ic_link), "Choose a Google Sheet", "Tally can only open the sheets you choose") { vm.chooseGoogleSheet() }
         Spacer(Modifier.height(12.dp))
         Choice(painterResource(R.drawable.ic_graph), "Try the demo", "A sample spreadsheet, with no sign-in needed", vm::tryDemo)
         if (vm.ui.sheets.isNotEmpty()) {
@@ -122,18 +121,9 @@ private fun Connect(vm: TallyViewModel, onPickFile: () -> Unit) {
         }
         Spacer(Modifier.height(24.dp))
         Text("Receipts are read on your phone and never uploaded.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    if (linkOpen) ModalBottomSheet({ linkOpen = false }, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-        var link by rememberSaveable { mutableStateOf("") }
-        Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 24.dp).navigationBarsPadding().imePadding()) {
-            Text("Google Sheets link", style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.height(6.dp))
-            Text("In Google Sheets, tap Share, then Copy link.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(18.dp))
-            Field("Link", link, { link = it }, KeyboardType.Uri)
-            Spacer(Modifier.height(18.dp))
-            BigButton("Open sheet", enabled = link.isNotBlank()) { linkOpen = false; vm.connectLink(link) }
-        }
+        // Someone choosing their first spreadsheet sees no ad.
+        if (vm.ui.schema != null) BannerAd(ads, "connect")
+        Spacer(Modifier.height(24.dp))
     }
 }
 
@@ -195,8 +185,13 @@ private fun Home(vm: TallyViewModel, ads: Ads, removeAds: RemoveAds, onScan: () 
                     Text(ui.loadError, style = MaterialTheme.typography.bodyLarge)
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button({ vm.go(Screen.CONNECT) }) { Text("Choose spreadsheet") }
-                        TextButton(vm::refresh) { Text("Try again") }
+                        if (ui.repick != null) {
+                            Button({ vm.chooseGoogleSheet(ui.repick) }) { Text("Choose this sheet") }
+                            TextButton({ vm.go(Screen.CONNECT) }) { Text("Use another") }
+                        } else {
+                            Button({ vm.go(Screen.CONNECT) }) { Text("Choose spreadsheet") }
+                            TextButton(vm::refresh) { Text("Try again") }
+                        }
                     }
                 }
                 else if (ui.schema != null) Text("Nothing in this tab yet. Scan a receipt to add the first entry.", Modifier.padding(4.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -212,8 +207,7 @@ private fun Home(vm: TallyViewModel, ads: Ads, removeAds: RemoveAds, onScan: () 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
             if (!all && ui.shown.size > 6) item(key = "older") { TextButton({ all = true }) { Text("Show all %,d entries".format(ui.shown.size)) } }
-            // Well clear of the entries, which can be tapped, so nobody hits an ad by mistake.
-            item(key = "ad") { BoxWithConstraints(Modifier.padding(top = 48.dp)) { BannerAd(ads, maxWidth.value.toInt()) } }
+            if (ui.loadError == null) item(key = "ad") { BannerAd(ads, "home") }
         }
         Row(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             BigButton("Scan receipt", Modifier.weight(1f), painterResource(R.drawable.ic_scan), ready, onScan)
@@ -432,7 +426,7 @@ private fun People(people: List<String>, chosen: List<String>, max: Int, everyon
 // ----- Columns -----
 
 @Composable
-private fun Columns(vm: TallyViewModel) {
+private fun Columns(vm: TallyViewModel, ads: Ads) {
     val s = vm.ui.schema ?: return
     LazyColumn(Modifier.fillMaxSize().insideEdges(), contentPadding = PaddingValues(20.dp, 0.dp, 20.dp, 24.dp)) {
         item {
@@ -458,6 +452,7 @@ private fun Columns(vm: TallyViewModel) {
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
+        item(key = "ad") { BannerAd(ads, "columns") }
     }
 }
 

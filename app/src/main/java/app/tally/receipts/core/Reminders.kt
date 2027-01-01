@@ -26,17 +26,19 @@ object Reminders {
         return out
     }
 
-    /** What each person still has to pay, leaving out payments already sent and waiting to be confirmed. */
-    fun owing(h: DebtHistory): Map<String, List<Transfer>> = settle(h.now)
+    /** Who still has to pay whom, leaving out payments already sent and waiting to be confirmed. */
+    fun unpaid(h: DebtHistory): List<Transfer> = settle(h.now)
         .map { t -> t.copy(amount = t.amount - (h.waiting[t.from to t.to] ?: 0.0)) }.filter { it.amount >= DebtHistory.SETTLED }
-        .groupBy { it.from }.filterValues { l -> l.sumOf { it.amount } >= MINIMUM - 0.001 }
+
+    /** The same by person, for those who owe enough to be worth an email. */
+    fun owing(h: DebtHistory): Map<String, List<Transfer>> = unpaid(h).groupBy { it.from }.filterValues { l -> l.sumOf { it.amount } >= MINIMUM - 0.001 }
 
     fun write(name: String, to: String, debts: List<Transfer>, currency: String?, payeeEmails: Map<String, String>, link: String?): Reminder {
-        fun sum(d: Double) = "$" + money(d)
+        fun sum(d: Double) = Money.label(money(d), currency ?: "$")
         val total = debts.sumOf { it.amount }
         val lines = debts.joinToString("\n") { d -> "  - ${sum(d.amount)} to ${d.to}" + (payeeEmails[d.to]?.let { " (e-transfer: $it)" } ?: "") }
         return Reminder(name, to.trim(), total, "Reminder: you owe ${sum(total)}",
-            "Hi $name,\n\nHere is what you still owe the group${currency?.let { " ($it)" } ?: ""}:\n\n$lines\n\nOnce you've paid, add it to the shared sheet and these emails will stop.${link?.let { "\n$it" } ?: ""}\n\nThanks!")
+            "Hi $name,\n\nHere is what you still owe the group:\n\n$lines\n\nOnce you've paid, add it to the shared sheet and these emails will stop.${link?.let { "\n$it" } ?: ""}\n\nThanks!")
     }
 
     fun due(last: LocalDate?, everyDays: Int, today: LocalDate) = last == null || !last.plusDays(everyDays.toLong()).isAfter(today)
