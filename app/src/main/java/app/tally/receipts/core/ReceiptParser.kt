@@ -20,6 +20,7 @@ object ReceiptParser {
     private val tip = rx("\\b(tip|gratuity|service charge)\\b")
     private val cash = rx("\\b(cash|change|tender(ed)?|rounding|auth|approved)\\b")
     private val noise = rx("^(welcome|thank|receipt|invoice|order|table|server|guest|check|tel|phone|www|http|date|time|customer copy|merchant copy|store #|cashier)|\\.(com|ca)\\b|\\b(street|st|ave|avenue|road|rd|blvd|drive|dr|hwy|suite|unit)\\b\\.?|\\b[A-Z]\\d[A-Z]\\s?\\d[A-Z]\\d\\b|\\(?\\d{3}\\)?[ -.]\\d{3}[ -.]\\d{4}")
+    private val greeting = rx("\\b(welcomes?|thanks?|you|copy|receipt)\\b")
     private val months = listOf("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
     fun rows(lines: List<OcrLine>): List<List<OcrLine>> {
@@ -67,8 +68,19 @@ object ReceiptParser {
     private fun merchant(rows: List<List<OcrLine>>): String {
         val candidates = rows.take(7).map { r -> r.joinToString(" ") { it.text }.trim() to r.maxOf { it.height } }
             .filter { (t, _) -> t.count { it.isLetter() } >= 3 && t.count { it.isDigit() } <= t.length / 3 && !noise.containsMatchIn(t) && amounts(t).isEmpty() }
-        val (name, _) = candidates.withIndex().maxByOrNull { (i, c) -> c.second * (1.0 - 0.08 * i) }?.value ?: return ""
+        val (biggest, _) = candidates.withIndex().maxByOrNull { (i, c) -> c.second * (1.0 - 0.08 * i) }?.value ?: return ""
+        val name = printedName(biggest, candidates.map { it.first }) ?: biggest
         return if (name == name.uppercase()) name.lowercase().split(' ').joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } } else name
+    }
+
+    /** Logos are often misread ("NonNa"), so prefer a plain printed line that repeats the name, such as "Nonna Pizzeria". */
+    private fun printedName(logo: String, lines: List<String>): String? {
+        val words = logo.lowercase().split(' ')
+        return lines.firstOrNull { l ->
+            val w = l.lowercase().split(' ')
+            l != logo && w.size in words.size..words.size + 2 && w.take(words.size) == words &&
+                l.none { it.isDigit() } && !greeting.containsMatchIn(l)
+        }
     }
 
     private fun date(s: String, today: LocalDate, dayFirst: Boolean): LocalDate? {

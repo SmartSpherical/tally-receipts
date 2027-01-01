@@ -8,7 +8,10 @@ An Android app that reads a receipt and adds it to your spreadsheet, whatever co
 - **Adapts to your columns.** It finds the header row and matches columns such as date, merchant, total, currency, tax, tip, category, who paid and who it's split between. Correct any guess under *Match columns*.
 - **Knows your people.** Names come from the sheet's dropdown lists, or from names already entered.
 - **Shared bills.** Pick several payers, and give an extra payer a custom amount if the sheet has a column for it.
-- **Careful with your file.** It re-reads the sheet before saving, writes only the new row, keeps formulas and formatting, and offers Undo.
+- **Who owes what.** A line graph of everyone's balance over time, worked out from who paid and who each expense was split between. It also reads a repayments table (sender, amount, receiver) and a currency and rate table if the sheet has them on other tabs.
+- **Email reminders.** Sends people who owe $1 or more a note from your own Gmail, when you tap or automatically every day or week. Off until you turn it on, and only to addresses you've confirmed.
+- **Careful with your file.** It re-reads the sheet before saving, writes only the cells it needs to, keeps formulas and formatting, and offers Undo.
+- **Fix mistakes.** Tap a saved entry to edit or delete it. Only the cells you change are rewritten, and deleting clears the row without moving the others.
 
 ## Install
 
@@ -37,6 +40,8 @@ Google requires each app build to be registered before it can edit Sheets. It's 
    ./gradlew :app:signingReport
    ```
 
+For email reminders, also enable the **Gmail API** and add the `gmail.send` scope under **Data access**. It lets Tally send, not read.
+
 Nothing needs to be added to the code. An app signed with a different key needs its own client ID. Copies installed from Google Play are signed by Google, so they need one too, using the SHA-1 under *App signing* in the Play Console.
 
 ## Limits
@@ -48,10 +53,12 @@ Nothing needs to be added to the code. An app signed with a different key needs 
 
 ## Code
 
-`core/` is plain Kotlin with no Android code: receipt parsing, column detection, and a small `.xlsx` editor that leaves everything but the new row untouched. `data/` reads and writes files and Google Sheets. `ui/` is Jetpack Compose.
+`core/` is plain Kotlin with no Android code: receipt parsing, column detection, and a small `.xlsx` editor that leaves everything but the cells being changed untouched. `data/` reads and writes files and Google Sheets. `ui/` is Jetpack Compose.
 
 ```bash
 ./gradlew :app:testDebugUnitTest
 ```
+
+To check the debt graph against a workbook with `Expenses`, `Repayments` and `Debt Graph` tabs, set `DEBT_SAMPLE` to its path.
 
 To also test against your own workbooks (each needs an `Expenses` tab), set `XLSX_SAMPLES` to their paths, separated by `|`.

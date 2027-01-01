@@ -32,7 +32,10 @@ data class Grid(
 sealed interface Value {
     data class Text(val text: String) : Value
     data class Number(val number: Double) : Value
-    data class Date(val date: LocalDate) : Value
+    /** [styled] when the cell already shows dates its own way, so the sheet's format is kept. */
+    data class Date(val date: LocalDate, val styled: Boolean = false) : Value
+    /** A cell exactly as its source stored it, so a change can be undone without losing anything. */
+    data class Raw(val data: String) : Value
     data object Clear : Value
 }
 

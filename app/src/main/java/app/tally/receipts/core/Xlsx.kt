@@ -103,8 +103,14 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         return rows to merges
     }
 
-    /** Writes [values] (by column) into a row, returning the whole new file. */
-    fun write(sheet: String, row: Int, values: Map<Int, Value>): ByteArray {
+    fun raw(sheet: String, row: Int, columns: Set<Int>): Map<Int, Value> {
+        val xml = parts[sheets.first { it.name == sheet }.path]!!.decodeToString()
+        val cells = findRow(xml, row)?.let { parseRow(xml.substring(it.bodyStart, it.bodyEnd)) } ?: sortedMapOf()
+        return columns.associateWith { c -> cells[c]?.let { Value.Raw(it) } ?: Value.Clear }
+    }
+
+    /** Writes [values] (by column) into a row, returning the whole new file. [carry] copies formulas down from the row above. */
+    fun write(sheet: String, row: Int, values: Map<Int, Value>, carry: Boolean = true): ByteArray {
         val ref = sheets.first { it.name == sheet }
         var xml = parts[ref.path]!!.decodeToString()
         require("<sheetData" in xml) { "This spreadsheet uses a format the app can't edit safely." }
@@ -116,6 +122,10 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
 
         for ((col, value) in values) {
             val old = cells[col]
+            if (old != null && "<f" in old) {
+                require(!Regex("<f\\b[^>]*\\sref=").containsMatchIn(old)) { "${columnLetters(col)}${row + 1} holds a formula that other cells rely on. Change it in the spreadsheet itself." }
+                dropCalcChain(edited)
+            }
             var style = attr(old ?: aboveCells[col] ?: "", "s")?.toInt()
             if (value is Value.Date && (style == null || style !in dateStyles)) {
                 style = attr(aboveCells[col] ?: "", "s")?.toInt()?.takeIf { it in dateStyles } ?: dateStyles.minOrNull() ?: addDateStyle(edited)
@@ -123,13 +133,14 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
             val head = "<c r=\"${columnLetters(col)}${row + 1}\"" + (style?.let { " s=\"$it\"" } ?: "")
             cells[col] = when (value) {
                 is Value.Clear -> "$head/>"
+                is Value.Raw -> value.data
                 is Value.Number -> "$head><v>${value.number.toBigDecimal().toPlainString()}</v></c>"
                 is Value.Date -> "$head><v>${Dates.toSerial(value.date) - if (date1904) 1462 else 0}</v></c>"
                 is Value.Text -> "$head t=\"inlineStr\"><is><t xml:space=\"preserve\">${escape(value.text)}</t></is></c>"
             }
         }
         // Carry formulas down when the sheet doesn't already have them on the new row.
-        if (values.values.any { it !is Value.Clear }) aboveCells.forEach { (col, c) ->
+        if (carry && values.values.any { it !is Value.Clear }) aboveCells.forEach { (col, c) ->
             val f = Regex("<f>([^<]*)</f>").find(c)?.groupValues?.get(1)
             if (f != null && col !in values && cells[col]?.contains("<f") != true)
                 cells[col] = "<c r=\"${columnLetters(col)}${row + 1}\"${attr(c, "s")?.let { " s=\"$it\"" } ?: ""}><f>${shiftDown(f)}</f></c>"
@@ -182,6 +193,13 @@ class Xlsx private constructor(private val parts: LinkedHashMap<String, ByteArra
         val block = "<cellXfs count=\"${n + 1}\">${m.groupValues[1]}<xf numFmtId=\"14\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs>"
         edited["xl/styles.xml"] = xml.replaceRange(m.range, block).encodeToByteArray()
         return n
+    }
+
+    /** Excel's optional list of formula cells. It rebuilds it, but complains if it names a cell that no longer has one. */
+    private fun dropCalcChain(edited: MutableMap<String, ByteArray>) {
+        if (edited.remove("xl/calcChain.xml") == null) return
+        for ((name, tag) in listOf("[Content_Types].xml" to "Override", "xl/_rels/workbook.xml.rels" to "Relationship"))
+            edited[name]?.let { edited[name] = it.decodeToString().replace(Regex("<$tag\\b[^>]*calcChain[^>]*/>"), "").encodeToByteArray() }
     }
 
     private fun recalcOnOpen(xml: String): String {

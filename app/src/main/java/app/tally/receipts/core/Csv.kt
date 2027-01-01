@@ -31,6 +31,8 @@ class Csv(text: String) {
         Cell(s, s.trim().toDoubleOrNull(), false, runCatching { LocalDate.parse(s.trim()) }.isSuccess)
     } })
 
+    fun raw(row: Int, columns: Set<Int>): Map<Int, Value> = columns.associateWith { Value.Raw(rows.getOrNull(row)?.getOrNull(it) ?: "") }
+
     fun write(row: Int, values: Map<Int, Value>): String {
         val copy = rows.map { it.toMutableList() }.toMutableList()
         while (copy.size <= row) copy += MutableList(rows.firstOrNull()?.size ?: 0) { "" }
@@ -38,6 +40,7 @@ class Csv(text: String) {
             while (copy[row].size <= c) copy[row] += ""
             copy[row][c] = when (v) {
                 is Value.Clear -> ""
+                is Value.Raw -> v.data
                 is Value.Date -> v.date.toString()
                 is Value.Number -> v.number.toBigDecimal().toPlainString()
                 // A receipt must never be able to plant a formula.

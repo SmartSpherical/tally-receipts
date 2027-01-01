@@ -26,7 +26,10 @@ interface SheetSource {
     suspend fun title(): String
     suspend fun tabs(): List<String>
     suspend fun grid(tab: String): Grid
-    suspend fun write(tab: String, row: Int, values: Map<Int, Value>)
+    /** Cells exactly as stored, to hand back to [write] when undoing. */
+    suspend fun raw(tab: String, row: Int, columns: Set<Int>): Map<Int, Value>
+    /** [carry] copies formulas down from the row above, which only a new entry needs. */
+    suspend fun write(tab: String, row: Int, values: Map<Int, Value>, carry: Boolean = true)
 }
 
 /** A message that is safe and useful to show as is. */
@@ -66,9 +69,13 @@ class FileSource(private val context: Context, private val uri: Uri) : SheetSour
         }
     }
 
-    override suspend fun write(tab: String, row: Int, values: Map<Int, Value>) = withContext(Dispatchers.IO) {
+    override suspend fun raw(tab: String, row: Int, columns: Set<Int>) = withContext(Dispatchers.IO) {
+        bytes().let { if (isXlsx(it)) open(it).raw(tab, row, columns) else Csv(it.decodeToString()).raw(row, columns) }
+    }
+
+    override suspend fun write(tab: String, row: Int, values: Map<Int, Value>, carry: Boolean) = withContext(Dispatchers.IO) {
         val before = bytes()
-        val after = if (isXlsx(before)) open(before).write(tab, row, values) else Csv(before.decodeToString()).write(row, values).encodeToByteArray()
+        val after = if (isXlsx(before)) open(before).write(tab, row, values, carry) else Csv(before.decodeToString()).write(row, values).encodeToByteArray()
         if (isXlsx(after)) open(after).grid(tab) // must read back cleanly before it replaces the original
         context.filesDir.resolve("last-backup").writeBytes(before)
         try {
@@ -79,30 +86,31 @@ class FileSource(private val context: Context, private val uri: Uri) : SheetSour
     }
 }
 
+/** A short-lived pass for one Google permission. Throws [NeedsConsent] when the user has to approve it first. */
+suspend fun googleToken(context: Context, scope: String): String = suspendCancellableCoroutine { k ->
+    val request = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(scope))).build()
+    Identity.getAuthorizationClient(context).authorize(request)
+        .addOnSuccessListener { r ->
+            val pending = r.pendingIntent
+            when {
+                r.hasResolution() && pending != null -> k.resumeWithException(NeedsConsent(pending))
+                r.accessToken != null -> k.resume(r.accessToken!!)
+                else -> k.resumeWithException(UserError("Google sign-in didn't finish. Try again."))
+            }
+        }
+        .addOnFailureListener { e ->
+            k.resumeWithException(UserError(
+                if (e is ApiException && e.statusCode in setOf(8, 10)) "Google access isn't set up for this build of the app yet. See \"Google Sheets links\" in the README."
+                else "Couldn't sign in to Google. Check your connection and try again."))
+        }
+}
+
 /** A native Google Sheet, edited through the Sheets API as the signed-in user. */
 class GoogleSheetSource(private val context: Context, private val id: String) : SheetSource {
     private var meta: JSONObject? = null
 
-    private suspend fun token(): String = suspendCancellableCoroutine { k ->
-        val request = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/spreadsheets"))).build()
-        Identity.getAuthorizationClient(context).authorize(request)
-            .addOnSuccessListener { r ->
-                val pending = r.pendingIntent
-                when {
-                    r.hasResolution() && pending != null -> k.resumeWithException(NeedsConsent(pending))
-                    r.accessToken != null -> k.resume(r.accessToken!!)
-                    else -> k.resumeWithException(UserError("Google sign-in didn't finish. Try again."))
-                }
-            }
-            .addOnFailureListener { e ->
-                k.resumeWithException(UserError(
-                    if (e is ApiException && e.statusCode in setOf(8, 10)) "Google Sheets access isn't set up for this build of the app yet. See \"Google Sheets links\" in the README."
-                    else "Couldn't sign in to Google. Check your connection and try again."))
-            }
-    }
-
     private suspend fun call(path: String, body: JSONObject? = null): JSONObject {
-        val token = token()
+        val token = googleToken(context, "https://www.googleapis.com/auth/spreadsheets")
         return withContext(Dispatchers.IO) {
             val c = URL("https://sheets.googleapis.com/v4/spreadsheets/$id$path").openConnection() as HttpURLConnection
             try {
@@ -168,23 +176,33 @@ class GoogleSheetSource(private val context: Context, private val id: String) : 
         }
     }
 
-    override suspend fun write(tab: String, row: Int, values: Map<Int, Value>) {
+    override suspend fun raw(tab: String, row: Int, columns: Set<Int>): Map<Int, Value> {
+        val range = "${quoted(tab)}!A${row + 1}:${columnLetters(columns.maxOrNull() ?: 0)}${row + 1}"
+        val sheet = call("?ranges=${enc(range)}&fields=${enc("sheets(data(rowData(values(userEnteredValue,userEnteredFormat.numberFormat))))")}").getJSONArray("sheets").getJSONObject(0)
+        val cells = sheet.optJSONArray("data")?.optJSONObject(0)?.optJSONArray("rowData").objects().firstOrNull()?.optJSONArray("values").objects()
+        return columns.associateWith { Value.Raw((cells.getOrNull(it) ?: JSONObject()).toString()) }
+    }
+
+    override suspend fun write(tab: String, row: Int, values: Map<Int, Value>, carry: Boolean) {
         meta = null
         val p = props(tab); val sheetId = p.getInt("sheetId")
         val requests = JSONArray()
         val have = p.getJSONObject("gridProperties").getInt("rowCount")
         if (row >= have) requests.put(JSONObject().put("appendDimension", JSONObject().put("sheetId", sheetId).put("dimension", "ROWS").put("length", row - have + 20)))
         values.forEach { (col, v) ->
-            val cell = JSONObject(); var fields = "userEnteredValue"
+            val cell = if (v is Value.Raw) JSONObject(v.data) else JSONObject(); var fields = "userEnteredValue"
             when (v) {
                 is Value.Clear -> Unit
+                is Value.Raw -> fields += ",userEnteredFormat.numberFormat"
                 // Typed values: receipt text can never be interpreted as a formula.
                 is Value.Text -> cell.put("userEnteredValue", JSONObject().put("stringValue", v.text))
                 is Value.Number -> cell.put("userEnteredValue", JSONObject().put("numberValue", v.number))
                 is Value.Date -> {
                     cell.put("userEnteredValue", JSONObject().put("numberValue", Dates.toSerial(v.date)))
-                    cell.put("userEnteredFormat", JSONObject().put("numberFormat", JSONObject().put("type", "DATE").put("pattern", "yyyy-mm-dd")))
-                    fields += ",userEnteredFormat.numberFormat"
+                    if (!v.styled) {
+                        cell.put("userEnteredFormat", JSONObject().put("numberFormat", JSONObject().put("type", "DATE").put("pattern", "yyyy-mm-dd")))
+                        fields += ",userEnteredFormat.numberFormat"
+                    }
                 }
             }
             requests.put(JSONObject().put("updateCells", JSONObject()
@@ -192,7 +210,7 @@ class GoogleSheetSource(private val context: Context, private val id: String) : 
                 .put("fields", fields).put("start", JSONObject().put("sheetId", sheetId).put("rowIndex", row).put("columnIndex", col))))
         }
         // Carry formulas down if the sheet doesn't already have them on this row.
-        if (values.values.any { it !is Value.Clear } && row > 0) {
+        if (carry && values.values.any { it !is Value.Clear } && row > 0) {
             val g = grid(tab)
             (0 until g.width).filter { c -> c !in values && g.cell(row - 1, c).isFormula && g.cell(row, c).let { it.isBlank && !it.isFormula } }.forEach { c ->
                 fun at(r: Int) = JSONObject().put("sheetId", sheetId).put("startRowIndex", r).put("endRowIndex", r + 1).put("startColumnIndex", c).put("endColumnIndex", c + 1)

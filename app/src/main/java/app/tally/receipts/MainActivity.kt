@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.core.content.IntentCompat
+import app.tally.receipts.ads.Ads
 import app.tally.receipts.ui.TallyApp
 import app.tally.receipts.ui.TallyTheme
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
@@ -21,6 +22,7 @@ import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
 
 class MainActivity : ComponentActivity() {
     private val vm by viewModels<TallyViewModel>()
+    private lateinit var ads: Ads
 
     private val pickFile = registerForActivityResult(OpenDocument()) { it?.let(vm::connectFile) }
     private val pickPhoto = registerForActivityResult(PickVisualMedia()) { it?.let(vm::scan) }
@@ -33,15 +35,19 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState == null) shared(intent)
+        ads = Ads(this).also { it.start() }
         setContent {
             TallyTheme {
                 LaunchedEffect(vm.ui.consent) {
                     vm.ui.consent?.let { consent.launch(IntentSenderRequest.Builder(it.intentSender).build()); vm.consentLaunched() }
                 }
-                TallyApp(vm, onScan = ::scan, onPhoto = ::photo, onPickFile = { pickFile.launch(SHEET_TYPES) })
+                LaunchedEffect(vm.ui.justSaved) { if (vm.ui.justSaved) { vm.savedSeen(); ads.receiptSaved() } }
+                TallyApp(vm, ads, onScan = ::scan, onPhoto = ::photo, onPickFile = { pickFile.launch(SHEET_TYPES) })
             }
         }
     }
+
+    override fun onDestroy() { ads.destroy(); super.onDestroy() }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); shared(intent) }
 

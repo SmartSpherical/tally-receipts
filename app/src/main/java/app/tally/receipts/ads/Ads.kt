@@ -1,0 +1,131 @@
+package app.tally.receipts.ads
+
+import android.app.Activity
+import android.content.Context
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
+import app.tally.receipts.BuildConfig
+import com.google.android.gms.ads.*
+import com.google.android.gms.ads.interstitial.InterstitialAd
+import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import com.google.android.ump.ConsentInformation
+import com.google.android.ump.ConsentRequestParameters
+import com.google.android.ump.UserMessagingPlatform
+import kotlin.concurrent.thread
+
+/** A full-screen ad is due after every this many saved receipts. */
+const val RECEIPTS_PER_AD = 3
+
+fun fullScreenAdDue(receiptsSinceAd: Int) = receiptsSinceAd >= RECEIPTS_PER_AD
+
+/**
+ * A banner on the home screen, and a full-screen ad after every third saved receipt.
+ * Nothing loads until any consent question the law requires has been answered.
+ * Ad requests carry nothing from receipts or spreadsheets.
+ */
+class Ads(private val activity: Activity) {
+    private val prefs = activity.getSharedPreferences("tally", 0)
+    private val consent = UserMessagingPlatform.getConsentInformation(activity)
+    private var beginning = false
+    private var loading = false
+    private var fullScreen: InterstitialAd? = null
+    private var bannerRequested = false
+
+    private var ready by mutableStateOf(false)
+    var bannerHeight by mutableStateOf<Dp>(0.dp); private set
+    var banner by mutableStateOf<AdView?>(null); private set
+
+    /** Whether the law asks for a way to change the consent answer later; the menu then offers it. */
+    var privacyChoices by mutableStateOf(false); private set
+
+    fun start() {
+        val finish = {
+            privacyChoices = consent.privacyOptionsRequirementStatus == ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
+            if (consent.canRequestAds()) begin()
+        }
+        consent.requestConsentInfoUpdate(activity, ConsentRequestParameters.Builder().build(),
+            { UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { finish() } }, { finish() })
+        // An answer from an earlier visit still counts while this one is being checked.
+        if (consent.canRequestAds()) begin()
+    }
+
+    fun showPrivacyChoices() = UserMessagingPlatform.showPrivacyOptionsForm(activity) {}
+
+    private fun begin() {
+        if (beginning) return
+        beginning = true
+        // Off the main thread, as starting the ad system can hold up the screen.
+        val context: Context = activity.applicationContext
+        thread(name = "ads-start") {
+            MobileAds.initialize(context) { activity.runOnUiThread { if (!activity.isDestroyed) { ready = true; loadFullScreen() } } }
+        }
+    }
+
+    /** Loads the banner once, for the width it will fill. Takes no space until an ad arrives. */
+    fun loadBanner(widthDp: Int) {
+        if (!ready || bannerRequested) return
+        bannerRequested = true
+        val size = AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(activity, widthDp)
+        banner = AdView(activity).apply {
+            setAdSize(size)
+            adUnitId = BuildConfig.AD_BANNER
+            adListener = object : AdListener() {
+                override fun onAdLoaded() { bannerHeight = size.height.dp }
+                // With no ad to show, leave no gap, and try again the next time Home is opened.
+                override fun onAdFailedToLoad(error: LoadAdError) { if (bannerHeight == 0.dp) { bannerRequested = false; banner = null; destroy() } }
+            }
+            loadAd(AdRequest.Builder().build())
+        }
+    }
+
+    val canShowBanner get() = ready
+
+    private fun loadFullScreen() {
+        if (!ready || loading || fullScreen != null) return
+        loading = true
+        InterstitialAd.load(activity, BuildConfig.AD_INTERSTITIAL, AdRequest.Builder().build(), object : InterstitialAdLoadCallback() {
+            override fun onAdLoaded(ad: InterstitialAd) { fullScreen = ad; loading = false }
+            override fun onAdFailedToLoad(error: LoadAdError) { loading = false }
+        })
+    }
+
+    /**
+     * Counts a receipt that is already safely saved, then shows the ad if it's due. If no ad is
+     * loaded, nothing waits: the count stays and the next saved receipt tries again.
+     */
+    fun receiptSaved() {
+        val count = prefs.getInt(COUNT, 0) + 1
+        prefs.edit { putInt(COUNT, count) }
+        val ad = fullScreen
+        if (!fullScreenAdDue(count) || ad == null || activity.isFinishing) return loadFullScreen()
+        fullScreen = null
+        ad.fullScreenContentCallback = object : FullScreenContentCallback() {
+            override fun onAdShowedFullScreenContent() { prefs.edit { putInt(COUNT, 0) } }
+            override fun onAdDismissedFullScreenContent() = loadFullScreen()
+            override fun onAdFailedToShowFullScreenContent(error: AdError) = loadFullScreen()
+        }
+        ad.show(activity)
+    }
+
+    fun destroy() { banner?.destroy(); banner = null; fullScreen = null }
+
+    private companion object { const val COUNT = "receiptsSinceAd" }
+}
+
+@Composable
+fun BannerAd(ads: Ads, widthDp: Int, modifier: Modifier = Modifier) {
+    val visible = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+    LaunchedEffect(ads.canShowBanner, visible) { if (visible) ads.loadBanner(widthDp) }
+    val view = ads.banner ?: return
+    DisposableEffect(view, visible) { if (visible) view.resume() else view.pause(); onDispose { view.pause() } }
+    AndroidView({ (view.parent as? android.view.ViewGroup)?.removeView(view); view }, modifier.fillMaxWidth().height(ads.bannerHeight))
+}

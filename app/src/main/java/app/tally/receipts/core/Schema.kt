@@ -47,12 +47,64 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
 
     /** First row below everything already entered. Pre-filled formulas and currencies don't count as entries. */
     fun nextRow(grid: Grid): Int {
-        val inputs = columns.filter { it.role != Role.CALCULATED && it.role != Role.CURRENCY && it.role != Role.IGNORE }.map { it.index }
         for (r in grid.rows.indices.reversed()) {
             if (r <= headerRow) break
-            if (inputs.any { c -> grid.cell(r, c).let { !it.isBlank && !it.isFormula } }) return r + 1
+            if (isEntry(grid, r)) return r + 1
         }
         return headerRow + 1
+    }
+
+    fun isEntry(grid: Grid, row: Int) = columns.any { c ->
+        c.role != Role.CALCULATED && c.role != Role.CURRENCY && c.role != Role.IGNORE && grid.cell(row, c.index).let { !it.isBlank && !it.isFormula }
+    }
+
+    /** The typed part of a row, kept to tell later whether someone else has changed it. */
+    fun cells(grid: Grid, row: Int): Map<Int, Cell> = columns.filter { it.role != Role.CALCULATED }.associate { it.index to grid.cell(row, it.index) }
+
+    fun unchanged(cells: Map<Int, Cell>, grid: Grid, row: Int) = cells.all { (c, was) ->
+        grid.cell(row, c).let { now -> now.isFormula == was.isFormula && (was.isFormula || now.text == was.text) }
+    }
+
+    /** The reverse of [toRow]: what an existing row says. */
+    fun read(cells: Map<Int, Cell>): Draft {
+        fun cell(c: Column) = cells[c.index] ?: Cell()
+        fun text(role: Role) = of(role).firstOrNull()?.let { cell(it).text.trim() } ?: ""
+        fun num(role: Role) = of(role).firstOrNull()?.let(::cell)?.let { it.number ?: parseMoney(it.text) }
+        fun names(cols: List<Column>) = if (cols.size == 1 && cols[0].options.isEmpty()) cell(cols[0]).text.split(',', ';', '&') else cols.map { cell(it).text }
+        fun List<String>.clean() = map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val payerCols = of(Role.PAYER) + of(Role.CO_PAYER)
+        val amounts = of(Role.CO_PAYER).associate { c -> cell(c).text.trim() to columns.firstOrNull { it.index == c.index + 1 && it.role == Role.CO_AMOUNT }?.let(::cell)?.takeIf { !it.isFormula }?.number }
+        return Draft(
+            date = runCatching { LocalDate.parse(text(Role.DATE)) }.getOrNull(), merchant = text(Role.DESCRIPTION), total = num(Role.AMOUNT),
+            currency = text(Role.CURRENCY).ifEmpty { null }, subtotal = num(Role.SUBTOTAL), tax = num(Role.TAX), tip = num(Role.TIP), payment = text(Role.PAYMENT),
+            payers = names(payerCols).clean().mapIndexed { i, n -> Payer(n, if (i == 0) null else amounts[n]) }, participants = names(of(Role.PARTICIPANT)).clean(),
+            extras = columns.filter { it.role == Role.OTHER || it.role == Role.CATEGORY }.associate { it.index to cell(it).text.trim() }.filterValues { it.isNotEmpty() },
+        )
+    }
+
+    /** Only the cells that differ between [old] and [new], so an edit leaves everything else in the row as it was. */
+    fun changes(cells: Map<Int, Cell>, old: Draft, new: Draft): Map<Int, Value> {
+        val a = toRow(old); val b = toRow(new)
+        val touched = (a.keys + b.keys).filter { a[it] != b[it] }.toMutableSet()
+        // Names can sit in any of their columns, so a changed list is written out whole.
+        if (old.payers != new.payers) touched += (of(Role.PAYER) + of(Role.CO_PAYER) + of(Role.CO_AMOUNT).filter { cells[it.index]?.isFormula != true || it.index in b }).map { it.index }
+        if (old.participants != new.participants) touched += of(Role.PARTICIPANT).map { it.index }
+        return touched.associateWith { c -> (b[c] ?: Value.Clear).let { if (it is Value.Date) it.copy(styled = cells[c]?.isDate == true) else it } }
+            .filterNot { (c, v) -> v is Value.Clear && cells[c].let { it == null || (it.isBlank && !it.isFormula) } }
+    }
+
+    /** What to clear to delete a row's entry. Pre-filled cells and anything beside the table are left alone. */
+    fun clearing(grid: Grid, row: Int): Map<Int, Value> {
+        val core = columns.filter { it.role in setOf(Role.DATE, Role.DESCRIPTION, Role.AMOUNT) }.map { it.index }
+        if (core.isEmpty()) return emptyMap()
+        val all = columns.map { it.index }.toSet()
+        var first = core.min(); var last = core.max()
+        while (first - 1 in all) first--
+        while (last + 1 in all) last++
+        val next = nextRow(grid)
+        return columns.filter { it.index in first..last && it.role != Role.CALCULATED && it.role != Role.IGNORE }.map { it.index }
+            .filter { c -> grid.cell(row, c).let { !it.isBlank || it.isFormula } && grid.cell(next, c).let { it.isBlank && !it.isFormula } }
+            .associateWith { Value.Clear }
     }
 
     fun toRow(d: Draft): Map<Int, Value> {
@@ -155,6 +207,22 @@ object SchemaDetector {
         }
         return Schema(headerRow, finished, people)
     }
+}
+
+fun parseMoney(s: String): Double? {
+    val t = s.filter { it.isDigit() || it == '.' || it == ',' || it == '-' }
+    val decimal = maxOf(t.lastIndexOf('.'), t.lastIndexOf(','))
+    val hasCents = decimal >= 0 && t.length - decimal - 1 in 1..2
+    return (if (hasCents) t.take(decimal).filter { it.isDigit() || it == '-' } + "." + t.drop(decimal + 1) else t.filter { it.isDigit() || it == '-' }).toDoubleOrNull()
+}
+
+/** Whether a cell still holds what was written to it. */
+fun Value.isIn(cell: Cell) = when (this) {
+    is Value.Clear -> cell.isBlank
+    is Value.Text -> cell.text.removePrefix("'") == text
+    is Value.Number -> cell.number == number
+    is Value.Date -> cell.text == date.toString()
+    is Value.Raw -> true
 }
 
 fun money(d: Double): String = BigDecimal(d).setScale(2, RoundingMode.HALF_UP).toPlainString()

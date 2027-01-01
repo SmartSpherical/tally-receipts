@@ -37,12 +37,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.tally.receipts.*
 import app.tally.receipts.R
+import app.tally.receipts.ads.Ads
+import app.tally.receipts.ads.BannerAd
 import app.tally.receipts.core.*
 import java.time.Instant
 import java.time.ZoneOffset
 
 @Composable
-fun TallyApp(vm: TallyViewModel, onScan: () -> Unit, onPhoto: () -> Unit, onPickFile: () -> Unit) {
+fun TallyApp(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -> Unit, onPickFile: () -> Unit) {
     val ui = vm.ui
     val snack = remember { SnackbarHostState() }
     LaunchedEffect(ui.message) {
@@ -50,7 +52,8 @@ fun TallyApp(vm: TallyViewModel, onScan: () -> Unit, onPhoto: () -> Unit, onPick
         val r = snack.showSnackbar(m, if (ui.undoable) "Undo" else null, duration = if (ui.undoable || m.length > 60) SnackbarDuration.Long else SnackbarDuration.Short)
         vm.messageShown(); if (r == SnackbarResult.ActionPerformed) vm.undo()
     }
-    BackHandler(ui.screen == Screen.REVIEW || ui.screen == Screen.COLUMNS || (ui.screen == Screen.CONNECT && ui.schema != null)) { vm.go(Screen.HOME) }
+    BackHandler(ui.screen == Screen.REMINDERS) { vm.go(Screen.DEBTS) }
+    BackHandler(ui.screen == Screen.DEBTS || ui.screen == Screen.REVIEW || ui.screen == Screen.COLUMNS || (ui.screen == Screen.CONNECT && ui.schema != null)) { vm.go(Screen.HOME) }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box {
             AnimatedContent(ui.screen, transitionSpec = {
@@ -59,7 +62,9 @@ fun TallyApp(vm: TallyViewModel, onScan: () -> Unit, onPhoto: () -> Unit, onPick
             }, label = "screen") { screen ->
                 when (screen) {
                     Screen.CONNECT -> Connect(vm, onPickFile)
-                    Screen.HOME -> Home(vm, onScan, onPhoto)
+                    Screen.HOME -> Home(vm, ads, onScan, onPhoto)
+                    Screen.DEBTS -> DebtsScreen(vm)
+                    Screen.REMINDERS -> RemindersScreen(vm)
                     Screen.REVIEW -> Review(vm, onScan)
                     Screen.COLUMNS -> Columns(vm)
                 }
@@ -77,6 +82,8 @@ fun TallyApp(vm: TallyViewModel, onScan: () -> Unit, onPhoto: () -> Unit, onPick
         }
     }
 }
+
+private const val PRIVACY_POLICY = "https://smartspherical.github.io/Tally-Privacy-Policy/"
 
 // ----- Connect -----
 
@@ -123,8 +130,9 @@ private fun Choice(icon: Painter, title: String, detail: String, onClick: () -> 
 // ----- Home -----
 
 @Composable
-private fun Home(vm: TallyViewModel, onScan: () -> Unit, onPhoto: () -> Unit) {
+private fun Home(vm: TallyViewModel, ads: Ads, onScan: () -> Unit, onPhoto: () -> Unit) {
     val ui = vm.ui; val ready = ui.schema != null && ui.busy == null
+    var all by rememberSaveable(ui.title, ui.tab) { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(20.dp, 20.dp, 20.dp, 20.dp)) {
             item {
@@ -132,10 +140,19 @@ private fun Home(vm: TallyViewModel, onScan: () -> Unit, onPhoto: () -> Unit) {
                     Column(Modifier.fillMaxWidth().padding(start = 22.dp, end = 10.dp, top = 12.dp, bottom = 20.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(ui.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            SheetMenu(vm)
+                            SheetMenu(vm, ads)
                         }
                         TabPicker(vm)
                         if (ui.schema != null) Text("Next receipt goes in row ${ui.nextRow + 1}", style = MaterialTheme.typography.bodyMedium)
+                        if (ui.schema?.has(Role.PAYER) == true) {
+                            Spacer(Modifier.height(14.dp))
+                            Surface(vm::openDebts, enabled = ready, shape = CircleShape, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.1f), contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
+                                Row(Modifier.padding(start = 14.dp, end = 18.dp, top = 11.dp, bottom = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(painterResource(R.drawable.ic_graph), null, Modifier.size(20.dp)); Spacer(Modifier.width(10.dp))
+                                    Text("Who owes what", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(28.dp))
@@ -150,8 +167,8 @@ private fun Home(vm: TallyViewModel, onScan: () -> Unit, onPhoto: () -> Unit) {
                 }
                 else if (ui.schema != null) Text("Nothing in this tab yet. Scan a receipt to add the first entry.", Modifier.padding(4.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            items(ui.recent, key = { it.row }) { e ->
-                Row(Modifier.fillMaxWidth().animateItem().padding(horizontal = 4.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+            items(if (all) ui.recent else ui.recent.take(6), key = { it.row }) { e ->
+                Row(Modifier.fillMaxWidth().animateItem().clickable(ready, onClickLabel = "Edit or delete") { vm.open(e) }.padding(horizontal = 4.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(e.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (e.subtitle.isNotEmpty()) Text(e.subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -160,6 +177,9 @@ private fun Home(vm: TallyViewModel, onScan: () -> Unit, onPhoto: () -> Unit) {
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
+            if (!all && ui.recent.size > 6) item(key = "older") { TextButton({ all = true }) { Text("Show older entries") } }
+            // Well clear of the entries, which can be tapped, so nobody hits an ad by mistake.
+            item(key = "ad") { BoxWithConstraints(Modifier.padding(top = 48.dp)) { BannerAd(ads, maxWidth.value.toInt()) } }
         }
         Row(Modifier.padding(horizontal = 20.dp, vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             BigButton("Scan receipt", Modifier.weight(1f), painterResource(R.drawable.ic_scan), ready, onScan)
@@ -184,7 +204,8 @@ private fun TabPicker(vm: TallyViewModel) {
 }
 
 @Composable
-private fun SheetMenu(vm: TallyViewModel) {
+private fun SheetMenu(vm: TallyViewModel, ads: Ads) {
+    val links = androidx.compose.ui.platform.LocalUriHandler.current
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton({ open = true }) { Icon(Icons.Default.MoreVert, "Spreadsheet options") }
@@ -192,6 +213,9 @@ private fun SheetMenu(vm: TallyViewModel) {
             DropdownMenuItem({ Text("Refresh") }, { open = false; vm.refresh() })
             DropdownMenuItem({ Text("Match columns") }, { open = false; vm.go(Screen.COLUMNS) }, enabled = vm.ui.schema != null)
             DropdownMenuItem({ Text("Change spreadsheet") }, { open = false; vm.go(Screen.CONNECT) })
+            HorizontalDivider()
+            DropdownMenuItem({ Text("Privacy policy") }, { open = false; links.openUri(PRIVACY_POLICY) })
+            if (ads.privacyChoices) DropdownMenuItem({ Text("Ad privacy choices") }, { open = false; ads.showPrivacyChoices() })
         }
     }
 }
@@ -202,13 +226,16 @@ private fun SheetMenu(vm: TallyViewModel) {
 @Composable
 private fun Review(vm: TallyViewModel, onScan: () -> Unit) {
     val s = vm.ui.schema ?: return; val f = vm.ui.form
+    val entry = vm.ui.editing
     var dateOpen by remember { mutableStateOf(false) }
+    var deleteOpen by remember { mutableStateOf(false) }
     val problem = vm.problem()
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             BackButton { vm.go(Screen.HOME) }
             Spacer(Modifier.weight(1f))
             if (f.fromPhoto) TextButton(onScan) { Text("Scan again") }
+            if (entry != null) IconButton({ deleteOpen = true }, enabled = vm.ui.busy == null) { Icon(Icons.Default.Delete, "Delete entry") }
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
             Surface(Modifier.fillMaxWidth(), shape = ReceiptShape, color = MaterialTheme.colorScheme.surfaceContainerLowest) {
@@ -220,7 +247,7 @@ private fun Review(vm: TallyViewModel, onScan: () -> Unit) {
                     }
                     Spacer(Modifier.height(14.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (s.has(Role.DATE)) Pill(f.date?.toString()?.let(::niceDate) ?: "Add a date") { dateOpen = true }
+                        if (s.has(Role.DATE)) Pill(f.date?.toString()?.let(::niceDate) ?: f.dateText.ifEmpty { "Add a date" }) { dateOpen = true }
                         s.of(Role.CURRENCY).firstOrNull()?.let { c -> OptionPill(f.currency, "Currency", c.options.ifEmpty { listOf("CAD", "USD", "EUR", "GBP", "MXN") }) { v -> vm.edit { it.copy(currency = v) } } }
                     }
                 }
@@ -255,9 +282,13 @@ private fun Review(vm: TallyViewModel, onScan: () -> Unit) {
             Spacer(Modifier.height(24.dp))
         }
         Box(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
-            BigButton(problem ?: "Add to ${vm.ui.tab}", Modifier.fillMaxWidth(), enabled = problem == null && vm.ui.busy == null, onClick = vm::save)
+            BigButton(problem ?: if (entry != null) "Save changes" else "Add to ${vm.ui.tab}", Modifier.fillMaxWidth(), enabled = problem == null && vm.ui.busy == null, onClick = vm::save)
         }
     }
+    if (deleteOpen && entry != null) AlertDialog({ deleteOpen = false }, title = { Text("Delete this entry?") },
+        text = { Text("${entry.title}${if (entry.amount.isEmpty()) "" else ", ${entry.amount}"}. This clears row ${entry.row} in ${vm.ui.tab}. Your other rows stay where they are.") },
+        confirmButton = { TextButton({ deleteOpen = false; vm.delete() }) { Text("Delete", color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton({ deleteOpen = false }) { Text("Cancel") } })
     if (dateOpen) {
         val state = rememberDatePickerState((f.date ?: java.time.LocalDate.now()).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli())
         DatePickerDialog({ dateOpen = false }, confirmButton = { TextButton({
@@ -267,7 +298,7 @@ private fun Review(vm: TallyViewModel, onScan: () -> Unit) {
 }
 
 @Composable
-private fun Section(title: String, hint: String?) {
+internal fun Section(title: String, hint: String?) {
     Spacer(Modifier.height(26.dp))
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
@@ -336,10 +367,10 @@ private fun Columns(vm: TallyViewModel) {
 // ----- Pieces -----
 
 @Composable
-private fun BackButton(onClick: () -> Unit) = IconButton(onClick) { Icon(Icons.AutoMirrored.Default.ArrowBack, "Back") }
+internal fun BackButton(onClick: () -> Unit) = IconButton(onClick) { Icon(Icons.AutoMirrored.Default.ArrowBack, "Back") }
 
 @Composable
-private fun BigButton(text: String, modifier: Modifier = Modifier.fillMaxWidth(), icon: Painter? = null, enabled: Boolean = true, onClick: () -> Unit) =
+internal fun BigButton(text: String, modifier: Modifier = Modifier.fillMaxWidth(), icon: Painter? = null, enabled: Boolean = true, onClick: () -> Unit) =
     Button(onClick, modifier.height(60.dp), enabled, shape = MaterialTheme.shapes.large) {
         if (icon != null) { Icon(icon, null); Spacer(Modifier.width(12.dp)) }
         Text(text, style = MaterialTheme.typography.titleMedium)
@@ -358,7 +389,7 @@ private fun BareField(value: String, onChange: (String) -> Unit, hint: String, s
 }
 
 @Composable
-private fun Field(label: String, value: String, onChange: (String) -> Unit, type: KeyboardType = KeyboardType.Text, hint: String? = null, trailing: @Composable (() -> Unit)? = null) =
+internal fun Field(label: String, value: String, onChange: (String) -> Unit, type: KeyboardType = KeyboardType.Text, hint: String? = null, trailing: @Composable (() -> Unit)? = null) =
     TextField(value, onChange, Modifier.fillMaxWidth(), label = { Text(label) }, placeholder = hint?.let { { Text(it) } }, singleLine = true, shape = MaterialTheme.shapes.medium, trailingIcon = trailing,
         keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = ImeAction.Done, capitalization = if (type == KeyboardType.Text) KeyboardCapitalization.Sentences else KeyboardCapitalization.None),
         colors = TextFieldDefaults.colors(focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -375,7 +406,7 @@ private fun OptionField(label: String, value: String, options: List<String>, fre
 }
 
 @Composable
-private fun Pill(text: String, onClick: () -> Unit) = Surface(onClick, shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) { Text(text, Modifier.padding(horizontal = 16.dp, vertical = 9.dp), style = MaterialTheme.typography.labelLarge) }
+internal fun Pill(text: String, onClick: () -> Unit) = Surface(onClick, shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) { Text(text, Modifier.padding(horizontal = 16.dp, vertical = 9.dp), style = MaterialTheme.typography.labelLarge) }
 
 @Composable
 private fun OptionPill(value: String, hint: String, options: List<String>, onChange: (String) -> Unit) {
