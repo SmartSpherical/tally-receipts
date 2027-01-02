@@ -21,7 +21,14 @@ data class Column(val index: Int, val header: String, val role: Role, val option
 )
 
 /** How a sheet with a column for each person marks who's included: with [on], or with what they owe out of the total or [whole]. */
-data class ShareStyle(val kind: Kind, val on: Value = Value.Text("x"), val off: Value? = null, val whole: Double = 1.0) { enum class Kind { MARK, AMOUNT, PERCENT } }
+data class ShareStyle(val kind: Kind, val on: Value = Value.Text("x"), val off: Value? = null, val whole: Double = 1.0,
+    /** An "All" column, and whether the sheet ticks everyone's own column along with it. */
+    val everyone: Int? = null, val allToo: Boolean = false,
+    /** A "Split evenly" column, which only says who's included when nobody in particular is marked. */
+    val evenly: Int? = null,
+    /** This sheet's own word for someone being included, or their name under their own heading. */
+    val word: String? = null, val ownNames: Boolean = false,
+) { enum class Kind { MARK, AMOUNT, PERCENT } }
 
 /** Things worth reading that aren't for filling in, by column index, and how the sheet writes things. */
 data class Extra(
@@ -65,7 +72,7 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
         get() = if (has(Role.CO_PAYER) || of(Role.PAYER).any { it.options.isNotEmpty() && !it.several })
             of(Role.PAYER).size + of(Role.CO_PAYER).size else if (has(Role.PAYER)) 20 else 0
     val maxParticipants: Int
-        get() = of(Role.PARTICIPANT).let { if (it.size == 1 && it[0].person == null && (it[0].options.isEmpty() || it[0].several)) 50 else it.size }
+        get() = of(Role.PARTICIPANT).let { if (perPerson.isNotEmpty()) perPerson.size else if (it.size == 1 && it[0].person == null && (it[0].options.isEmpty() || it[0].several)) 50 else it.size }
 
     private val payerColumns = of(Role.PAYER) + of(Role.CO_PAYER)
     private val amountColumns by lazy { of(Role.CO_PAYER).associateWith(::findAmountColumn) }
@@ -107,8 +114,28 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
         return headerRow + 1
     }
 
-    fun isEntry(grid: Grid, row: Int) = columns.any { c ->
-        c.role != Role.CALCULATED && c.role != Role.CURRENCY && c.role != Role.IGNORE && grid.cell(row, c.index).let { !it.isBlank && !it.isFormula }
+    fun isEntry(grid: Grid, row: Int): Boolean {
+        val spare = prefilled(grid)
+        return columns.any { c -> grid.cell(row, c.index).let { !silent(c, it) && !(c.role == Role.DATE && spare.dates) && spare.usual[c.index].let { u -> u == null || (u != it.text && (it.number == null || parseMoney(u) != it.number)) } } }
+    }
+
+    /** Whether a cell says nothing by itself: empty, worked out by the sheet, or a box left unticked. */
+    private fun silent(c: Column, cell: Cell) = cell.isBlank || cell.isFormula || c.role == Role.CALCULATED || c.role == Role.CURRENCY || c.role == Role.IGNORE ||
+        cell.text.equals("false", true) || (c.person != null && mark(cell) == Mark.Off)
+
+    /** What the sheet has ready in rows that haven't been used yet, such as zeros, a usual payer, or the month's dates. */
+    private class Prefilled(val usual: Map<Int, String> = emptyMap(), val dates: Boolean = false)
+    @Volatile private var lastPrefilled: Pair<Grid, Prefilled>? = null
+    private fun prefilled(grid: Grid): Prefilled {
+        lastPrefilled?.let { if (it.first === grid) return it.second }
+        fun typed(r: Int) = columns.filter { !silent(it, grid.cell(r, it.index)) }
+        fun unused(r: Int) = (of(Role.DESCRIPTION) + of(Role.AMOUNT) + of(Role.SUBTOTAL)).all { c -> grid.cell(r, c.index).let { it.isBlank || it.isFormula || (c.role != Role.DESCRIPTION && (it.number ?: parseMoney(it.text)) == 0.0) } }
+        fun usual(r: Int) = typed(r).filter { it.role != Role.DATE }.associate { it.index to grid.cell(r, it.index).text }
+        val end = grid.rows.indices.reversed().firstOrNull { it > headerRow && typed(it).isNotEmpty() }
+        // One such row may be an entry somebody has only started. Two the same are the sheet's own doing.
+        val found = if (end == null || end - 1 <= headerRow || (!has(Role.AMOUNT) && !has(Role.DESCRIPTION)) || !unused(end) || !unused(end - 1) || typed(end).map { it.index } != typed(end - 1).map { it.index } || usual(end) != usual(end - 1)) Prefilled()
+            else Prefilled(usual(end), typed(end).any { it.role == Role.DATE })
+        return found.also { lastPrefilled = grid to it }
     }
 
     private val summary = Regex("^(?:(?:grand |sub ?|sum )?totals?(?: (?:spent|cost|paid|amount|expenses?|so far))?|sum|balance|average|avg|subtotal) ?$")
@@ -167,7 +194,9 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
     private val known by lazy { people.mapTo(HashSet(), Names::key) }
     private val cellNames = java.util.concurrent.ConcurrentHashMap<String, List<Names.Token>>() // the same few names come up thousands of times
     private fun names(cell: Cell): List<Names.Token> = if (cell.isBlank) emptyList() else cellNames[cell.text] ?: Names.split(cell.text, known, options).also { cellNames[cell.text] = it }
-    private val perPerson = of(Role.PARTICIPANT).filter { it.person != null }
+    private val perPerson = of(Role.PARTICIPANT).filter { it.person != null && it.index != extra.shares?.everyone }
+    private val together = of(Role.PARTICIPANT).firstOrNull { it.person != null && it.index == extra.shares?.everyone }
+    private val evenly = columns.firstOrNull { it.index == extra.shares?.evenly && it.role == Role.OTHER }
 
     private fun price(cell: (Column) -> Cell): Double? {
         fun num(c: Column?) = c?.let(cell)?.let { it.number ?: parseMoney(it.text) }
@@ -187,7 +216,19 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
         }
         val parts = linkedMapOf<String, Part>()
         val participants = if (perPerson.isNotEmpty()) perPerson.mapNotNull { c ->
-            when (val m = mark(cell(c))) { Mark.Off -> null; Mark.Unclear -> { unclear = true; null }; Mark.On -> c.person!!; is Mark.Some -> { parts[c.person!!] = m.part; c.person } }
+            when (val m = if (extra.shares?.ownNames == true && Names.key(cell(c).text) == Names.key(c.person!!)) Mark.On else mark(cell(c))) { Mark.Off -> null; Mark.Unclear -> { unclear = true; null }; Mark.On -> c.person!!; is Mark.Some -> { parts[c.person!!] = m.part; c.person } }
+        }.let { some ->
+            val all = together?.let { mark(cell(it)) } ?: Mark.Off; val names = perPerson.map { it.person!! }
+            when {
+                all is Mark.Unclear -> { unclear = true; some }
+                all is Mark.Some && all.part.kind == Part.Kind.AMOUNT -> { // shared by everyone, on top of anything of their own
+                    if (some.any { it !in parts }) unclear = true
+                    names.forEach { parts[it] = Part(Part.Kind.AMOUNT, (parts[it]?.value ?: 0.0) + all.part.value / names.size) }; names
+                }
+                all !is Mark.Off -> { if (parts.values.any { it.value != 1.0 }) unclear = true; parts.clear(); names }
+                some.isEmpty() && evenly != null && mark(cell(evenly)).let { it !is Mark.Off && it !is Mark.Unclear } -> names
+                else -> some
+            }
         } else of(Role.PARTICIPANT).flatMap { names(cell(it)) }.distinctBy { Names.key(it.name) }.map { t -> t.part?.let { parts[t.name] = it }; t.name }
         if (brief) return Draft(day(text(Role.DATE)), total = total, currency = text(Role.CURRENCY).ifEmpty { null }, payers = payers, participants = participants, parts = parts, unclear = unclear)
         return Draft(
@@ -203,7 +244,7 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
     private fun mark(c: Cell): Mark {
         val t = c.text.trim().lowercase()
         if (t.isEmpty() || t in OFF) return Mark.Off
-        if (t in ON) return Mark.On
+        if (t in ON || t == extra.shares?.word) return Mark.On
         if (t.endsWith("%")) return Share.percent(t)?.let { if (it == 0.0) Mark.Off else Mark.Some(Part(Part.Kind.PERCENT, it)) } ?: Mark.Unclear
         val n = c.number ?: parseMoney(t) ?: return Mark.Unclear
         return if (n == 0.0) Mark.Off else Mark.Some(Part(if (extra.shares?.kind == ShareStyle.Kind.AMOUNT) Part.Kind.AMOUNT else Part.Kind.RAW, n))
@@ -214,17 +255,20 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
         val style = extra.shares ?: return emptyMap(); val keys = who.map(Names::key)
         who.forEach { n -> require(Names.isGroup(n) || perPerson.any { Names.key(it.person!!) == Names.key(n) }) { "This sheet has a column for each person, but none for $n. Add one in the sheet first." } }
         val chosen = if (who.any(Names::meansEveryone)) perPerson else perPerson.filter { Names.key(it.person!!) in keys }
+        val asOne = together != null && style.kind != ShareStyle.Kind.AMOUNT && chosen.size == perPerson.size
         if (chosen.isEmpty()) return emptyMap()
         val each = if (style.kind == ShareStyle.Kind.AMOUNT) Share.split(total ?: return emptyMap(), List(chosen.size) { null }, false).amounts else emptyList()
         return buildMap {
-            if (style.off != null) (perPerson - chosen.toSet()).forEach { put(it.index, style.off) }
-            chosen.forEachIndexed { i, c -> put(c.index, when (style.kind) { ShareStyle.Kind.MARK -> style.on; ShareStyle.Kind.AMOUNT -> Value.Number(each[i]); ShareStyle.Kind.PERCENT -> Value.Number(style.whole / chosen.size) }) }
+            val on = if (asOne && !style.allToo) emptyList() else chosen
+            if (style.off != null) (perPerson - on.toSet() + listOfNotNull(together)).forEach { put(it.index, style.off) }
+            if (asOne) put(together!!.index, if (style.kind == ShareStyle.Kind.PERCENT) Value.Number(style.whole) else style.on)
+            on.forEachIndexed { i, c -> put(c.index, when (style.kind) { ShareStyle.Kind.MARK -> if (style.ownNames) Value.Text(c.person!!) else style.on; ShareStyle.Kind.AMOUNT -> Value.Number(each[i]); ShareStyle.Kind.PERCENT -> Value.Number(style.whole / chosen.size) }) }
         }
     }
 
     /** Only the cells that differ between [old] and [new], so an edit leaves everything else in the row as it was. */
     fun changes(cells: Map<Int, Cell>, old: Draft, new: Draft): Map<Int, Value> {
-        val own = perPerson.map { it.index }.toSet()
+        val own = (perPerson + listOfNotNull(together)).map { it.index }.toSet()
         val a = toRow(old) - own; var b: Map<Int, Value> = toRow(new) - own
         val touched = (a.keys + b.keys).filter { a[it] != b[it] }.toMutableSet()
         // Names can sit in any of their columns, so a changed list is written out whole.
@@ -256,8 +300,18 @@ data class Schema(val headerRow: Int, val columns: List<Column>, val people: Lis
         return columns.filter { it.index in first..last && it.role != Role.CALCULATED && it.role != Role.IGNORE }.map { it.index }
             // Extra payers belong to the entry even when their columns were added past a table to the side.
             .plus((of(Role.CO_PAYER) + of(Role.CO_PAYER).mapNotNull(::amountColumn)).map { it.index }).distinct()
-            .filter { c -> grid.cell(row, c).let { !it.isBlank || it.isFormula } && grid.cell(next, c).let { it.isBlank && !it.isFormula } }
-            .associateWith { Value.Clear }
+            .filter { c -> grid.cell(row, c).let { !it.isBlank || it.isFormula } && !grid.cell(next, c).isFormula }
+            .mapNotNull { c ->
+                val spare = grid.cell(next, c); val role = columns.first { it.index == c }.role
+                when {
+                    spare.isBlank -> c to Value.Clear
+                    // Back to what the sheet has ready in an unused row, such as an unticked box.
+                    role == Role.CURRENCY || role == Role.DATE || spare.text == grid.cell(row, c).text -> null
+                    spare.number != null -> c to Value.Number(spare.number)
+                    spare.text.equals("true", true) || spare.text.equals("false", true) -> c to Value.Flag(spare.text.equals("true", true))
+                    else -> c to Value.Text(spare.text)
+                }
+            }.toMap()
     }
 
     fun toRow(d: Draft): Map<Int, Value> {
@@ -341,6 +395,10 @@ object SchemaDetector {
         }
     }
 
+    private fun Cell.sign() = text.trim().lowercase().let { it in ON || it in OFF }
+    /** Tick boxes, or the like, rather than names. */
+    private fun ticks(data: List<Cell>) = data.isNotEmpty() && data.all { it.sign() || it.number == 0.0 || it.number == 1.0 } && data.any { it.sign() || it.number == 0.0 }
+
     fun detect(grid: Grid): Schema? {
         val headerRow = (0 until minOf(60, grid.rows.size)).map { r ->
             val labels = grid.rows[r].filter { !it.isBlank && it.number == null && !it.isDate && it.text.length < 60 }
@@ -372,6 +430,7 @@ object SchemaDetector {
                 data.isNotEmpty() && data.count { it.isFormula } * 2 > data.size -> Role.CALCULATED
                 continues -> if (prev.role == Role.PARTICIPANT) Role.PARTICIPANT else Role.IGNORE
                 prev?.role == Role.CO_PAYER && rx("^(paid|amount|amt|share|how much)").containsMatchIn(header) -> Role.CO_AMOUNT
+                (exact == Role.PARTICIPANT || exact == Role.PAYER) && ticks(data) -> Role.OTHER
                 exact != null && (exact !in money || fits(exact, data)) && !(exact == Role.PARTICIPANT && data.isNotEmpty() && data.all { it.number != null } && rx("people|members").containsMatchIn(header)) -> exact
                 else -> roleOf(Words.corrected(header))?.takeIf { it != exact && it !in used && fits(it, data) } ?: when {
                     data.isNotEmpty() && data.all { it.isDate } && Role.DATE !in used -> Role.DATE
@@ -412,7 +471,7 @@ object SchemaDetector {
 
         val style = if (cols.any { it.role == Role.PARTICIPANT }) null else perPerson(grid, headerRow, last, cols, payers)
         val nameCols = setOf(Role.PAYER, Role.CO_PAYER, Role.PARTICIPANT)
-        val people = (listed(nameCols) + cols.mapNotNull { it.person }).map { it.trim() }.filter { n -> n.isNotEmpty() && n.toDoubleOrNull() == null && !(Names.isGroup(n) && n.any(Char::isDigit)) }.distinctBy(Names::key).take(60)
+        val people = (listed(nameCols) + cols.filter { it.index != style?.everyone }.mapNotNull { it.person }).map { it.trim() }.filter { n -> n.isNotEmpty() && n.toDoubleOrNull() == null && !(Names.isGroup(n) && n.any(Char::isDigit)) }.distinctBy(Names::key).take(60)
         // Learn categories already in use when the sheet has no dropdown for them.
         val finished = cols.map { c ->
             if (c.role == Role.CATEGORY && c.options.isEmpty())
@@ -484,37 +543,58 @@ object SchemaDetector {
     private val belonging = rx("(?:['’]s)?(?:\\s*[-:]?\\s*(?:share|owes|owed|portion|part|split|cost|amount))?\\s*(?:\\([^)]*\\))?$")
     private val notNames = rx("\\b(\\w+ed|done|paid|check|notes?|tax|receipt|invoice|refund|business|personal|recurring|extra|total|sum|other|comments?|count|qty)\\b|\\?$")
 
-    /** Finds a run of columns headed with people's names, and how they're filled in. Marks them in [cols]. */
+    private val evenly = rx("^(?:shared?|split|divided?)(?: (?:evenly|equally|fairly|between|among|by|with|for))*\\??$")
+    private val settled = rx("^(?:paid|sent|pending|received|done|settled|owe[sd]?|late|unpaid|maybe|tbd|.*\\?.*)$")
+
+    /** Finds the columns headed with people's names, and how they're filled in. Marks them in [cols]. */
     private fun perPerson(grid: Grid, header: Int, last: Int, cols: MutableList<Column>, payers: Set<String>): ShareStyle? {
         if (payers.isEmpty()) return null
         fun person(c: Column) = belonging.replace(c.header.trim(), "").trim()
         fun cell(r: Int, c: Column) = grid.cell(r, c.index)
-        fun Cell.sign() = text.trim().lowercase().let { it in ON || it in OFF }
         val rows = (header + 1..last).filter { r -> cols.any { it.role == Role.PAYER && !cell(r, it).isBlank } }
         fun known(c: Column) = Names.key(person(c)) in payers
-        fun could(c: Column) = (c.role == Role.OTHER || c.role == Role.CALCULATED) && person(c).let { it.length in 1..30 && it.any(Char::isLetter) } && rows.all { r -> cell(r, c).let { it.isBlank || it.sign() || it.amount() != null } } && (known(c) || rows.any { !cell(it, c).isBlank } && !notNames.containsMatchIn(Words.plain(c.header)) && roleFor(c.header) == null)
-        var run = cols.indices.filter { known(cols[it]) && could(cols[it]) }.ifEmpty { return null }.let { hits -> var a = hits.first(); var b = a; while (b + 1 < cols.size && could(cols[b + 1])) b++; while (a > 0 && could(cols[a - 1])) a--; (a..b).map { cols[it] } }
+        fun everyone(c: Column) = !known(c) && (Names.isGroup(person(c).trimEnd('?', ' ')) || rx("^(?:shared?|split|divided?|for)\\b.* (?:all|every(?:one|body))\\??$").containsMatchIn(Words.plain(c.header)))
+        fun even(c: Column) = evenly.containsMatchIn(Words.plain(c.header))
+        fun own(r: Int, c: Column) = Names.key(cell(r, c).text) == Names.key(person(c))
+        // Some sheets have their own word for it, or put the name under the name.
+        val theirs = cols.filter { it.role == Role.OTHER && known(it) }; val ownNames = theirs.any { c -> rows.any { own(it, c) } }
+        val word = theirs.flatMap { c -> rows.filter { !own(it, c) }.map { cell(it, c) } }.filter { !it.isBlank && !it.sign() && it.amount() == null }.map { it.text.trim().lowercase() }
+            .takeIf { it.size > 1 && it.distinct().size == 1 }?.first()?.takeIf { it.length <= 12 && !settled.matches(it) }
+        fun odd(c: Column) = notNames.containsMatchIn(Words.plain(c.header)) || even(c) || roleFor(c.header) != null
+        fun could(c: Column) = (c.role == Role.OTHER || (c.role == Role.CALCULATED && !everyone(c))) && person(c).let { it.length in 1..30 && it.any(Char::isLetter) } &&
+            rows.all { r -> cell(r, c).let { it.isBlank || it.sign() || it.amount() != null || (ownNames && own(r, c)) || it.text.trim().lowercase() == word } } && (known(c) || everyone(c) || rows.any { !cell(it, c).isBlank } && !odd(c))
+        val hits = cols.indices.filter { known(cols[it]) && could(cols[it]) }.ifEmpty { return null }
+        var run = hits.let { var a = it.first(); var b = a; while (b + 1 < cols.size && could(cols[b + 1])) b++; while (a > 0 && could(cols[a - 1])) a--
+            // Someone who's had nothing yet has an empty column among the others.
+            val among = (it.first()..it.last()).filter { i -> val c = cols[i]; c.role == Role.OTHER && !odd(c) && rows.all { r -> cell(r, c).isBlank } && person(c).any(Char::isLetter) }
+            ((a..b) + it + among + cols.indices.filter { i -> everyone(cols[i]) && could(cols[i]) }.take(1)).distinct().sorted().map { i -> cols[i] } }
         val amount = cols.firstOrNull { it.role == Role.AMOUNT }
         fun values(r: Int, l: List<Column>) = l.mapNotNull { cell(r, it).takeIf { c -> !c.isBlank && !c.sign() }?.let { c -> if (c.text.trim().endsWith("%")) null else c.amount() } }
         fun adds(l: List<Column>) = rows.count { r -> val t = amount?.let { cell(r, it).amount() }; val v = values(r, l); t != null && t != 0.0 && v.isNotEmpty() && abs(v.sum() - t) <= 0.005 + 0.01 * l.size }
         val numeric = rows.count { values(it, run).isNotEmpty() }
-        val named = run.filter(::known)
+        val named = run.filter { known(it) || everyone(it) }
+        fun units(c: Column) = rows.all { r -> cell(r, c).let { it.isBlank || it.sign() || it.number == 0.0 || it.number == 1.0 } }
+        val sure = run.filter { c -> known(c) || everyone(c) || rows.all { cell(it, c).isBlank } || (units(c) && named.all(::units)) }
         // A number beside the names might not be another person's share, so only the sums can say.
-        if (numeric > 0 && run.size > named.size && adds(run) <= adds(named)) run = named
-        if (run.size < 2) return null
+        if (numeric > 0 && run.size > named.size && adds(run) <= adds(named)) run = sure
+        val all = run.firstOrNull(::everyone); run = run.filter { it == all || !everyone(it) }
+        if (run.size - (if (all == null) 0 else 1) < 2) return null
         val money = numeric > 0 && adds(run) * 2 > numeric && rows.any { r -> values(r, run).any { it != 1.0 } }
         run.forEach { c -> cols[cols.indexOfFirst { it.index == c.index }] = c.copy(role = Role.PARTICIPANT, person = person(c)) }
 
         val cells = rows.flatMap { r -> run.map { cell(r, it) } }
-        if (money) return ShareStyle(ShareStyle.Kind.AMOUNT)
+        val together = all?.let { a -> rows.filter { r -> cell(r, a).let { !it.isBlank && it.text.trim().lowercase() !in OFF && it.number != 0.0 } } }.orEmpty()
+        val allToo = together.count { r -> run.all { c -> cell(r, c).let { !it.isBlank && it.text.trim().lowercase() !in OFF && it.number != 0.0 } } } * 2 > together.size
+        val about = ShareStyle(ShareStyle.Kind.MARK, everyone = all?.index, allToo = allToo, evenly = cols.firstOrNull { it.role == Role.OTHER && even(it) && ticks(rows.map { r -> cell(r, it) }.filter { c -> !c.isBlank }) }?.index, word = word, ownNames = ownNames)
+        if (money) return about.copy(kind = ShareStyle.Kind.AMOUNT)
         val whole = rows.map { r -> run.mapNotNull { cell(r, it).number }.sum() }.filter { it > 0 }
         if (cells.any { it.text.trim().endsWith("%") } || (whole.isNotEmpty() && cells.any { it.number != null && it.number % 1 != 0.0 } && whole.all { abs(it - 1) < 0.011 }) || (whole.isNotEmpty() && whole.all { abs(it - 100) < 1.1 }))
-            return ShareStyle(ShareStyle.Kind.PERCENT, whole = if (whole.isNotEmpty() && whole.all { abs(it - 100) < 1.1 }) 100.0 else 1.0)
+            return about.copy(kind = ShareStyle.Kind.PERCENT, whole = if (whole.isNotEmpty() && whole.all { abs(it - 100) < 1.1 }) 100.0 else 1.0)
         fun word(c: Cell): Value = when { c.text.trim().equals("true", true) -> Value.Flag(true); c.text.trim().equals("false", true) -> Value.Flag(false); c.number != null -> Value.Number(c.number); else -> Value.Text(c.text.trim()) }
         fun usual(l: List<Cell>) = l.map(::word).groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
         val off = cells.filter { !it.isBlank && (it.text.trim().lowercase() in OFF || it.number == 0.0) }
         val on = cells.filter { !it.isBlank && it !in off }
-        return ShareStyle(ShareStyle.Kind.MARK, if (on.isNotEmpty() && on.all { it.number != null }) Value.Number(1.0) else usual(on.filter { it.number == null }) ?: Value.Text("x"), usual(off))
+        return about.copy(on = if (on.isNotEmpty() && on.all { it.number != null }) Value.Number(1.0) else usual(on.filter { it.number == null }) ?: Value.Text("x"), off = usual(off))
     }
 }
 

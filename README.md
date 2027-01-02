@@ -12,7 +12,7 @@ An Android app that reads a receipt and adds it to your spreadsheet, whatever co
 - **Who owes what.** A line graph of everyone's balance, from the last day to all time, worked out from who paid and who each expense was split between. It also reads a repayments table (sender, amount, receiver) and a currency and rate table if the sheet has them on other tabs.
 - **Mark as paid.** Lists who should pay whom, and records a full or part payment in the sheet's own repayments table, or as an entry that cancels the debt if it has none.
 - **Several currencies.** Labels each entry with its currency and converts with your sheet's exchange rates, however they're laid out, or ones you set in the app.
-- **Copes with how people really write things.** Misspelled headings, headings in several languages, "Alex/Sam", "everyone but Jo", uneven shares, and a column for each person. When Tally can't be sure of an entry, it leaves it out and says so.
+- **Copes with how people really write things.** Misspelled headings, headings in several languages, "Alex/Sam", "everyone but Jo", uneven shares, a column for each person with or without an "All" column, and spare rows pre-filled with tick boxes or zeros. When Tally can't be sure of an entry, it leaves it out and says so.
 - **Email reminders.** Sends people who owe $1 or more a note from your own Gmail, when you tap or automatically every day or week. Off until you turn it on, and only to addresses you've confirmed.
 - **Sort and filter.** Order entries by date, price, name or payer, and narrow them by date, price, people, category, currency or any text.
 - **Switch spreadsheets.** Tap the spreadsheet's name to go back to one you've opened before.

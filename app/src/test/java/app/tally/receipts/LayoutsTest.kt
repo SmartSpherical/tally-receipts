@@ -147,6 +147,55 @@ class LayoutsTest {
         Case("amounts beside names that don't add up", rows(plain, "2026-12-01,Hotel,90,Alex,\"Alex (40), Sam (20), Jo (10)\""), ends = Ends.SAID),
     )
 
+    /** A column for everyone at once, beside a column for each person. */
+    @Test fun everyoneColumns() {
+        fun g(head: String, a: String, b: String, c: String, more: String = "") = "Date,Item,Amount,Paid by,$head\n2026-12-01,Hotel,90,Alex,$a\n2026-12-02,Lunch,40,Sam,$b\n2026-12-03,Bus,10,Jo,$c$more"
+        check(
+            Case("All first", g("All,Alex,Sam,Jo", "1,0,0,0", "0,0,1,1", "0,1,0,0")),
+            Case("All with someone else ticked too", g("All,Alex,Sam,Jo", "1,0,1,0", "0,0,1,1", "0,1,0,0")),
+            Case("All with everyone ticked too", g("All,Alex,Sam,Jo", "1,1,1,1", "0,0,1,1", "0,1,0,0")),
+            Case("Everyone last", g("Alex,Sam,Jo,Everyone", ",,,x", ",x,x,", "x,,,")),
+            Case("Everybody, tick boxes", g("Everybody,Alex,Sam,Jo", "TRUE,FALSE,FALSE,FALSE", "FALSE,FALSE,TRUE,TRUE", "FALSE,TRUE,FALSE,FALSE")),
+            Case("All 3", g("All 3,Alex,Sam,Jo", "yes,no,no,no", "no,no,yes,yes", "no,yes,no,no")),
+            Case("All away from the names", g("All,Notes,Alex,Sam,Jo", "x,,,,", ",hi,,x,x", ",,x,,")),
+            Case("Shared by all", g("Shared by all,Alex,Sam,Jo", "TRUE,FALSE,FALSE,FALSE", "FALSE,FALSE,TRUE,TRUE", "FALSE,TRUE,FALSE,FALSE")),
+            Case("Split evenly", g("Split evenly?,Alex,Sam,Jo", "yes,,,", "no,,x,x", "no,x,,")),
+            Case("Shared, with the people ticked", g("Shared,Alex,Sam,Jo", "TRUE,TRUE,TRUE,TRUE", "TRUE,FALSE,TRUE,TRUE", "FALSE,TRUE,FALSE,FALSE")),
+            Case("amounts for all and for some", g("All,Alex,Sam,Jo", "90,,,", ",,20,20", ",10,,")),
+            Case("some for all and some of their own", g("All,Alex,Sam,Jo", "60,10,10,10", ",,20,20", ",10,,")),
+            Case("All, someone never paid and never named", g("All,Alex,Sam,Jo,Kim", "1,0,0,0,0", "0,0,1,1,0", "0,1,0,0,0"), want = mapOf("Alex" to -57.5, "Sam" to 2.5, "Jo" to 32.5, "Kim" to 22.5)),
+            Case("All beside uneven shares", g("All,Alex,Sam,Jo", "1,3,0,0", "0,0,1,1", "0,1,0,0"), ends = Ends.SAID),
+            Case("spare columns of zeros", g("All,Alex,Sam,Jo,,,", "1,0,0,0,0,0,0", "0,0,1,1,0,0,0", "0,1,0,0,0,0,0", "\n,,,,0,0,0,0,0,0,0".repeat(50))),
+            Case("names under names", g("Alex,Sam,Jo", "Alex,Sam,Jo", ",Sam,Jo", "Alex,,")),
+            Case("their own word", g("Alex,Sam,Jo", "included,included,included", ",included,included", "included,,")),
+            Case("names apart", g("Alex,Sam,Category,Jo", "x,x,Bed,x", ",x,Food,x", "x,,Ride,")),
+            Case("someone with ones who never paid", "Date,Item,Amount,Paid by,Alex,Sam,Jo\n2026-12-01,Hotel,90,Alex,1,1,1\n2026-12-02,Lunch,40,Sam,0,1,1\n2026-12-03,Bus,10,Sam,1,0,0", want = mapOf("Alex" to -50.0, "Jo" to 50.0)),
+        )
+    }
+
+    /** Rows made ready for later aren't entries, whatever they're made ready with. */
+    @Test fun rowsMadeReady() {
+        val tick = each(each, "TRUE,TRUE,TRUE", "FALSE,TRUE,TRUE", "TRUE,FALSE,FALSE"); val ones = each(each, "1,1,1", "0,1,1", "1,0,0")
+        val dated = "Date,Item,Amount,Paid by,Split between,Category,Done"
+        fun more(s: String) = "\n$s".repeat(40)
+        val sheets = mapOf("unticked boxes" to tick + more(",,,,FALSE,FALSE,FALSE"), "zeros" to ones + more(",,,,0,0,0"), "zero amounts too" to ones + more(",,0,,0,0,0"), "a usual payer" to ones + more(",,,Sam,0,0,0"),
+            "everyone ticked" to tick + more(",,,,TRUE,TRUE,TRUE"), "a usual split" to rows(plain) + more(",,,Alex,\"Alex, Sam, Jo\""), "a category and a box" to rows(dated) + more(",,,,,Food,FALSE"),
+            "the month's dates" to rows(plain) + (4..30).joinToString("") { "\n2026-12-%02d,,,,".format(it) }, "dates and a usual payer" to rows(plain) + (4..30).joinToString("") { "\n2026-12-%02d,,,Sam,".format(it) })
+        for ((name, sheet) in sheets) {
+            val g = Csv(sheet).grid("S"); val s = SchemaDetector.detect(g)!!
+            assertEquals(name, 4, s.nextRow(g)); assertEquals(name, 3, Entry.all(g, s).size); same(name, usual, balances(g))
+            // Add one, then delete it, and the row is ready again.
+            var csv = Csv(Csv(sheet).write(4, s.toRow(Draft(today, "Pizza", 30.0, payers = listOf(Payer("Jo")), participants = listOf("Alex")))))
+            fun now() = csv.grid("S")
+            fun schema() = SchemaDetector.detect(now())!!
+            assertEquals(name, 5, schema().nextRow(now())); assertEquals(name, "Pizza", Entry.all(now(), schema()).first().title); assertEquals(name, -20.0, balances(now()).getValue("Alex"), 0.011)
+            csv = Csv(csv.write(4, schema().clearing(now(), 4))); assertEquals(name, 4, schema().nextRow(now())); same("$name, deleted", usual, balances(now()))
+            csv = Csv(csv.write(2, schema().clearing(now(), 2))); assertEquals(name, 2, Entry.all(now(), schema()).size)
+        }
+        // Somebody may have only just started an entry, so one such row is kept.
+        listOf(rows(plain) + "\n,,,Sam,", rows(plain) + "\n2026-12-04,,,,").forEach { t -> val g = grid(t); assertEquals(5, SchemaDetector.detect(g)!!.nextRow(g)) }
+    }
+
     private val cur = "Date,Item,Amount,Currency,Paid by,Split between"
     /** 90 CAD, 20 USD at 2 and 20 SOL at 0.5, which come to the usual amounts in CAD. */
     private fun mixed(head: String = cur, cad: String = "CAD", usd: String = "USD", sol: String = "SOL") = "$head\n2026-12-01,Hotel,90,$cad,Alex,\"Alex, Sam, Jo\"\n2026-12-02,Lunch,20,$usd,Sam,\"Sam, Jo\"\n2026-12-03,Bus,20,$sol,Jo,Alex"
@@ -242,8 +291,9 @@ class LayoutsTest {
     /** A new entry has to land the way the sheet does things, read back right, and survive being changed. */
     @Test fun entriesFitEveryLayout() {
         val add = Draft(today, "Pizza", 30.0, payers = listOf(Payer("Sam")), participants = listOf("Alex", "Jo"))
-        val each = listOf("x,x,x|,x,x|x,,", "TRUE,TRUE,TRUE|FALSE,TRUE,TRUE|TRUE,FALSE,FALSE", "Yes,Yes,Yes|No,Yes,Yes|Yes,No,No", "1,1,1|0,1,1|1,0,0", "30,30,30|,20,20|10,,", "0.5,0.2,0.3|0,0.5,0.5|1,0,0", "50,20,30|,50,50|100,,")
-        val sheets = each.map { it.split('|').let { (a, b, c) -> each(this.each, a, b, c) } } + listOf(rows(plain), rows(plain) + "\n,,,,\nTotal,,140,,", rows("PAID DATE,Item_name,Ammount,Payed by,Splitt betwen"),
+        val each = listOf("x,x,x|,x,x|x,,", "TRUE,TRUE,TRUE|FALSE,TRUE,TRUE|TRUE,FALSE,FALSE", "Yes,Yes,Yes|No,Yes,Yes|Yes,No,No", "1,1,1|0,1,1|1,0,0", "30,30,30|,20,20|10,,", "0.5,0.2,0.3|0,0.5,0.5|1,0,0", "50,20,30|,50,50|100,,", "Alex,Sam,Jo|,Sam,Jo|Alex,,", "in it,in it,in it|,in it,in it|in it,,")
+        val all = listOf("1,0,0,0|0,0,1,1|0,1,0,0", "1,1,1,1|0,0,1,1|0,1,0,0", "TRUE,FALSE,FALSE,FALSE|FALSE,FALSE,TRUE,TRUE|FALSE,TRUE,FALSE,FALSE", "x,,,|,,x,x|,x,,", "90,,,|,,20,20|,10,,").map { it.split('|').let { (a, b, c) -> each("Date,Item,Amount,Paid by,All,Alex,Sam,Jo", a, b, c) } }
+        val sheets = all + each.map { it.split('|').let { (a, b, c) -> each(this.each, a, b, c) } } + listOf(rows(plain), rows(plain) + "\n,,,,\nTotal,,140,,", rows("PAID DATE,Item_name,Ammount,Payed by,Splitt betwen"),
             "Date,Item,Amount,Paid by,Split between,,\n2026-12-01,Hotel,90,Alex,Alex,Sam,Jo\n2026-12-02,Lunch,40,Sam,Sam,Jo,\n2026-12-03,Bus,10,Jo,Alex,,", "Our trip,,,,\n,,,,\n" + rows(plain),
             "Date,Item,Price,Tax,Total,Paid by,Split between\n2026-12-01,Hotel,80,10,90,Alex,\"Alex, Sam, Jo\"\n2026-12-02,Lunch,35,5,40,Sam,\"Sam, Jo\"\n2026-12-03,Bus,10,,10,Jo,Alex")
         for (sheet in sheets) {
@@ -299,7 +349,7 @@ class LayoutsTest {
 
     /** Anything at all may be in a spreadsheet, so nothing may crash. */
     @Test fun neverCrashes() {
-        val bits = listOf("", "Date", "Amount", "Paid by", "Split between", "Currency", "Rate", "From", "To", "Status", "Alex", "Sam", "Jo", "Alex, Sam", "everyone except", "all but Zed", "(", ")", "Alex (", "x2", "50%", "1/0", "=", "1 USD = CAD", "CAD", "USD", "\$", "€5", "-", "0", "1", "1e400", "NaN", "99999999999999999999", "2026-12-01", "31/31/2026", "TRUE", "\n", "\"", "é", "😀", "Total", "Qty", "Tax", "Payer 2", "Paid 2", "Alex's share", "²", "٣")
+        val bits = listOf("", "Date", "Amount", "Paid by", "Split between", "Currency", "Rate", "From", "To", "Status", "Alex", "Sam", "Jo", "Alex, Sam", "everyone except", "all but Zed", "(", ")", "Alex (", "x2", "50%", "1/0", "=", "1 USD = CAD", "CAD", "USD", "\$", "€5", "-", "0", "1", "1e400", "NaN", "99999999999999999999", "2026-12-01", "31/31/2026", "TRUE", "\n", "\"", "é", "😀", "Total", "Qty", "Tax", "Payer 2", "Paid 2", "Alex's share", "All", "Split evenly", "FALSE", "²", "٣")
         val r = java.util.Random(7)
         repeat(4000) { n ->
             fun sheet() = Grid("S", List(1 + r.nextInt(8)) { List(1 + r.nextInt(9)) { bits[r.nextInt(bits.size)].let { t -> val v = t.toDoubleOrNull()?.takeIf { it.isFinite() }; Cell(t, v, r.nextInt(12) == 0, t.length == 10 && t.startsWith("2026")) } } })

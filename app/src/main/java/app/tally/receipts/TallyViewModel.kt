@@ -534,8 +534,10 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             val (grid, schema) = reread(s, shown)
             val row = schema.nextRow(grid)
             val values = schema.toRow(draft(f, schema))
+            // Undo puts back anything the sheet had ready in the row, such as unticked boxes.
+            val before = if (values.keys.any { !grid.cell(row, it).isBlank }) s.raw(ui.tab, row, values.keys) else values.mapValues { Value.Clear }
             s.write(ui.tab, row, values)
-            saved = Saved(ui.tab, row, values, values.mapValues { Value.Clear }, "Removed")
+            saved = Saved(ui.tab, row, values, before, "Removed")
             if (!isDemo) prefs.edit { f.payers.firstOrNull()?.let { putString("payer", it) }; putString("currency", f.currency) }
             ui = ui.copy(screen = Screen.HOME, form = Form(), filter = Filter()) // so the new entry is never hidden
             show(ui.tab, s.grid(ui.tab))
